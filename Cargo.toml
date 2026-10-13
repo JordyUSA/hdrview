@@ -1,0 +1,58 @@
+[package]
+name = "hdrview"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+description = "Fast image viewer that shows HDR photos in HDR (scRGB surface), with JPEG gain maps"
+
+[dependencies]
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.36"
+egui-wgpu = { version = "0.36", default-features = false }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "dx12", "wgsl"] }
+
+lightcraft-codecs = { path = "../artcraft studio/lightcraft/crates/codecs", default-features = false, features = ["parallel", "jxl", "heif"] }
+lightcraft-heif = { path = "../artcraft studio/lightcraft/crates/heif" }
+lightcraft-color = { path = "../artcraft studio/lightcraft/crates/color" }
+lightcraft-geom = { path = "../artcraft studio/lightcraft/crates/geom" }
+lightcraft-raster = { path = "../artcraft studio/lightcraft/crates/raster", features = ["parallel"] }
+lightcraft-raw = { path = "../artcraft studio/lightcraft/crates/raw" }
+
+png = "0.18"
+exr = "1"
+image = { version = "0.25", default-features = false, features = ["hdr"] }
+half = "2"
+bytemuck = "1"
+rayon = "1"
+rfd = "0.17"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+
+avif-parse = { version = "1", optional = true }
+dav1d = { version = "0.10", optional = true }
+
+[features]
+default = []
+## AVIF decode through the system libdav1d (`apt install libdav1d-dev`).
+avif = ["dep:avif-parse", "dep:dav1d"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# decoders are unusably slow unoptimised, even in debug builds
+[profile.dev.package."*"]
+opt-level = 3
+
+# eframe 0.36.2 + emilk/egui#8703 (`SurfaceConfig::prefer_hdr`), the same branch LightCraft uses
+[patch.crates-io]
+ecolor = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
+eframe = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
+egui = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
+egui-wgpu = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
+egui-winit = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
+egui_glow = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
+emath = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
+epaint = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
+epaint_default_fonts = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }

@@ -1,0 +1,75 @@
+//! hdrview: a fast image viewer that shows HDR photos in HDR.
+
+mod app;
+mod decode;
+mod files;
+mod loader;
+mod present;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use decode::DecodeTarget;
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("hdrview=info")).init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--check") {
+        return check(&args[1..]);
+    }
+    let start = args.into_iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+
+    let mut options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default().with_title("hdrview").with_app_id("hdrview").with_inner_size([1400.0, 900.0]).with_maximized(true),
+        ..Default::default()
+    };
+    // an scRGB (Rgba16Float) surface when the system offers one; winit's default backend is
+    // native Wayland, which HDR needs (X11/XWayland windows never get an HDR surface)
+    options.wgpu_options.surface.prefer_hdr = std::env::var("HDRVIEW_HDR").as_deref() != Ok("0");
+    match eframe::run_native("hdrview", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start))))) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hdrview: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--check <file|dir>…`: decode headlessly at screen size and full size, report kind and timings.
+fn check(args: &[String]) -> ExitCode {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for a in args {
+        let p = PathBuf::from(a);
+        if p.is_dir() {
+            paths.extend(files::list(&p).0);
+        } else {
+            paths.push(p);
+        }
+    }
+    let mut failed = 0;
+    for p in &paths {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let fit = DecodeTarget { fit: Some((2880, 1800)), max_side: 16384, headroom: 4.0 };
+        let full = DecodeTarget { fit: None, ..fit };
+        match (decode::decode_file(p, &fit), decode::decode_file(p, &full)) {
+            (Ok(a), Ok(b)) => println!(
+                "{name:<28} {:<5} {:<24} {:>5}x{:<5} peak {:>6.2}  fit {:>4}x{:<4} {:>6.0} ms  full {:>6.0} ms",
+                a.format,
+                a.kind.label(),
+                b.source_width,
+                b.source_height,
+                b.peak,
+                a.width,
+                a.height,
+                a.decode_ms,
+                b.decode_ms
+            ),
+            (Err(e), _) | (_, Err(e)) => {
+                failed += 1;
+                println!("{name:<28} ERROR {e}");
+            }
+        }
+    }
+    if failed > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
