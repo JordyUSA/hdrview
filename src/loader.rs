@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::decode::{self, DecodeTarget, HdrImage};
 
@@ -31,20 +32,37 @@ struct Entry {
 struct Done {
     key: Key,
     epoch: u64,
-    result: Option<Result<HdrImage, String>>,
+    result: Result<HdrImage, String>,
 }
 
+struct Job {
+    key: Key,
+    path: PathBuf,
+    target: DecodeTarget,
+    epoch: u64,
+}
+
+/// Work shared with the decode threads.
+#[derive(Default)]
+struct Shared {
+    /// Waiting jobs, most important first (rebuilt by every `want`).
+    queue: VecDeque<Job>,
+    /// Keys being decoded right now.
+    running: HashSet<Key>,
+}
+
+/// Decodes at once: each can briefly hold several times its image in buffers, and decoders
+/// parallelise internally anyway, so more would only raise the peak memory.
+const DECODE_THREADS: usize = 2;
+
 pub struct Loader {
-    ctx: egui::Context,
-    pool: rayon::ThreadPool,
-    tx: Sender<Done>,
+    shared: Arc<(Mutex<Shared>, Condvar)>,
     rx: Receiver<Done>,
     cache: HashMap<Key, Entry>,
     errors: HashMap<usize, String>,
-    pending: HashSet<Key>,
-    /// Keys still worth decoding; a queued job whose key left this set is skipped.
-    wanted: Arc<Mutex<HashSet<Key>>>,
-    /// Bumped to drop every result still in flight (new folder, new headroom).
+    /// Keys the view wants now (never evicted).
+    wanted: HashSet<Key>,
+    /// Bumped to drop every result still in flight (a new folder or screen size).
     epoch: Arc<AtomicU64>,
     budget: usize,
     tick: u64,
@@ -53,22 +71,21 @@ pub struct Loader {
 
 impl Loader {
     pub fn new(ctx: egui::Context, budget: usize) -> Loader {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("decode-{i}"))
-            .build()
-            .expect("failed to start the decode threads");
+        let shared: Arc<(Mutex<Shared>, Condvar)> = Arc::default();
         let (tx, rx) = channel();
+        for i in 0..DECODE_THREADS {
+            let (shared, tx, ctx) = (shared.clone(), tx.clone(), ctx.clone());
+            let spawned = std::thread::Builder::new().name(format!("decode-{i}")).spawn(move || worker(&shared, &tx, &ctx));
+            if let Err(e) = spawned {
+                log::error!("decode thread: {e}");
+            }
+        }
         Loader {
-            ctx,
-            pool,
-            tx,
+            shared,
             rx,
             cache: HashMap::new(),
             errors: HashMap::new(),
-            pending: HashSet::new(),
-            wanted: Arc::default(),
+            wanted: HashSet::new(),
             epoch: Arc::default(),
             budget,
             tick: 0,
@@ -83,51 +100,38 @@ impl Loader {
             if done.epoch != epoch {
                 continue;
             }
-            self.pending.remove(&done.key);
             match done.result {
-                Some(Ok(image)) => {
+                Ok(image) => {
                     self.tick += 1;
                     self.next_id += 1;
                     self.cache.insert(done.key, Entry { id: self.next_id, image: Arc::new(image), last_used: self.tick });
                     self.errors.remove(&done.key.index);
                 }
-                Some(Err(e)) => {
+                Err(e) => {
                     log::warn!("image {}: {e}", done.key.index);
                     self.errors.insert(done.key.index, e);
                 }
-                None => {} // skipped: no longer wanted
             }
         }
         self.evict();
     }
 
-    /// Declare what the view needs now, most important first, and start what isn't there.
+    /// Declare what the view needs now, most important first: the queue becomes exactly the
+    /// wanted images that aren't cached or being decoded (anything else queued is dropped).
     pub fn want(&mut self, keys: &[(Key, PathBuf)], target: impl Fn(Level) -> DecodeTarget) {
-        {
-            let mut w = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
-            w.clear();
-            w.extend(keys.iter().map(|(k, _)| *k));
-        }
-        // anything queued but no longer wanted is skipped by its job; forget it here so a later
-        // want() can queue it again
-        let wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        self.pending.retain(|k| wanted.contains(k));
+        self.wanted = keys.iter().map(|(k, _)| *k).collect();
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let (lock, cv) = &*self.shared;
+        let mut sh = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        sh.queue.clear();
         for (key, path) in keys {
-            if self.cache.contains_key(key) || self.pending.contains(key) || self.errors.contains_key(&key.index) {
+            if self.cache.contains_key(key) || sh.running.contains(key) || self.errors.contains_key(&key.index) {
                 continue;
             }
-            self.pending.insert(*key);
-            let (key, path, target) = (*key, path.clone(), target(key.level));
-            let (tx, ctx, wanted, epoch_now, epoch) = (self.tx.clone(), self.ctx.clone(), self.wanted.clone(), self.epoch.load(Ordering::Acquire), self.epoch.clone());
-            self.pool.spawn_fifo(move || {
-                let live = epoch.load(Ordering::Acquire) == epoch_now && wanted.lock().unwrap_or_else(PoisonError::into_inner).contains(&key);
-                let result = live.then(|| decode::decode_file(&path, &target));
-                if let Some(Ok(img)) = &result {
-                    log::debug!("decoded {} ({:?}) {}x{} in {:.0} ms", path.display(), key.level, img.width, img.height, img.decode_ms);
-                }
-                let _ = tx.send(Done { key, epoch: epoch_now, result });
-                ctx.request_repaint();
-            });
+            sh.queue.push_back(Job { key: *key, path: path.clone(), target: target(key.level), epoch });
+        }
+        if !sh.queue.is_empty() {
+            cv.notify_all();
         }
     }
 
@@ -149,7 +153,10 @@ impl Loader {
     pub fn invalidate(&mut self, pred: impl Fn(Key, &HdrImage) -> bool) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.retain(|k, e| !pred(*k, &e.image));
-        self.pending.clear();
+        let mut sh = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        sh.queue.clear();
+        // (running decodes finish; their results carry the old epoch and are dropped)
+        sh.running.clear();
     }
 
     /// Forget everything (a new list of files).
@@ -158,9 +165,11 @@ impl Loader {
         self.errors.clear();
     }
 
-    /// Evict least recently used images that aren't wanted until the cache fits its budget.
+    /// Full-resolution images go as soon as they aren't wanted; then least recently used
+    /// images that aren't wanted until the cache fits its budget.
     fn evict(&mut self) {
-        let wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let wanted = &self.wanted;
+        self.cache.retain(|k, _| k.level == Level::Fit || wanted.contains(k));
         let mut total: usize = self.cache.values().map(|e| e.image.bytes()).sum();
         while total > self.budget {
             let victim = self.cache.iter().filter(|(k, _)| !wanted.contains(k)).min_by_key(|(_, e)| e.last_used).map(|(k, _)| *k);
@@ -169,5 +178,43 @@ impl Loader {
                 total -= e.image.bytes();
             }
         }
+    }
+}
+
+/// A decode thread: the most important waiting job, one at a time.
+fn worker(shared: &(Mutex<Shared>, Condvar), tx: &Sender<Done>, ctx: &egui::Context) {
+    let (lock, cv) = shared;
+    loop {
+        let job = {
+            let mut sh = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(job) = sh.queue.pop_front() {
+                    sh.running.insert(job.key);
+                    break job;
+                }
+                sh = cv.wait(sh).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let result = decode::decode_file(&job.path, &job.target);
+        if let Ok(img) = &result {
+            log::debug!("decoded {} ({:?}) {}x{} in {:.0} ms", job.path.display(), job.key.level, img.width, img.height, img.decode_ms);
+        }
+        // the decode's scratch buffers are freed; hand the memory back to the system
+        trim_heap();
+        lock.lock().unwrap_or_else(PoisonError::into_inner).running.remove(&job.key);
+        if tx.send(Done { key: job.key, epoch: job.epoch, result }).is_err() {
+            return; // the window is gone
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// Return freed heap pages to the OS (glibc keeps them otherwise, so the process looks as
+/// large as its biggest decode ever was).
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only walks the allocator's own free lists; it is thread-safe.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }

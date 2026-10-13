@@ -1,7 +1,7 @@
 //! Decode any supported file to scRGB half floats: linear sRGB primaries, 1.0 = SDR white,
 //! values above 1 kept (HDR), ready to upload as an `Rgba16Float` texture.
 
-mod gainmap;
+pub mod gainmap;
 pub mod hdr_tf;
 mod nclx;
 mod other;
@@ -13,10 +13,11 @@ mod avif;
 use std::path::Path;
 use std::time::Instant;
 
+use lightcraft_codecs::gainmap::{GainImage, GainMapMeta};
 use lightcraft_codecs::{DecodeOptions, Format};
 use lightcraft_geom::Orientation;
 use lightcraft_raster::resample::{self, Filter};
-use lightcraft_raster::{Plane, Rgb32f, par_rows};
+use lightcraft_raster::{Image, Plane, Rgb32f, par_rows};
 
 /// What kind of dynamic range an image has, as shown in the info overlay.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,8 +25,9 @@ pub enum HdrKind {
     Sdr,
     Pq,
     Hlg,
-    /// A gain map image, rebuilt at this weight (0 = SDR base, 1 = full HDR rendition).
-    GainMap { weight: f32 },
+    /// A gain map image (SDR base + gain map, combined on the GPU at the display's headroom);
+    /// `alternate` is the headroom at which the full HDR rendition shows.
+    GainMap { alternate: f32 },
     /// Scene- or display-linear float data (EXR, Radiance, float TIFF/JXL).
     Linear,
 }
@@ -36,13 +38,9 @@ impl HdrKind {
             HdrKind::Sdr => "SDR".into(),
             HdrKind::Pq => "HDR (PQ)".into(),
             HdrKind::Hlg => "HDR (HLG)".into(),
-            HdrKind::GainMap { weight } => format!("HDR (gain map, {:.0} %)", weight * 100.0),
+            HdrKind::GainMap { alternate } => format!("HDR (gain map, up to {alternate:.1}×)"),
             HdrKind::Linear => "HDR (linear float)".into(),
         }
-    }
-
-    pub fn is_gain_map(self) -> bool {
-        matches!(self, HdrKind::GainMap { .. })
     }
 }
 
@@ -53,29 +51,42 @@ pub struct DecodeTarget {
     pub fit: Option<(u32, u32)>,
     /// The GPU's largest texture side: larger images are scaled down to it.
     pub max_side: u32,
-    /// Display headroom (highest scRGB value it shows); ≤ 1 = an SDR display.
-    pub headroom: f32,
+}
+
+/// A gain map ready for the GPU: 8-bit codes, oriented like the base image, with the metadata
+/// the shader needs. One channel (`R8`) or three (stored RGBA: there is no 3-byte format).
+pub struct GainTexture {
+    pub width: u32,
+    pub height: u32,
+    /// 1 or 4 bytes per pixel.
+    pub channels: u32,
+    pub data: Vec<u8>,
+    pub meta: GainMapMeta,
 }
 
 /// A decoded image as RGBA half floats (scRGB).
 pub struct HdrImage {
     pub width: u32,
     pub height: u32,
-    /// `width × height × 4` IEEE half floats (bits).
+    /// `width × height × 4` IEEE half floats (bits): scRGB, or for a gain map image the linear
+    /// base in its own primaries (the shader applies the gain, then [`HdrImage::to_srgb`]).
     pub rgba: Vec<u16>,
+    pub gain: Option<GainTexture>,
+    /// Base primaries → sRGB, applied by the shader after the gain (identity otherwise).
+    pub to_srgb: [[f32; 3]; 3],
     pub kind: HdrKind,
     pub format: &'static str,
     /// Full-resolution size, orientation applied.
     pub source_width: u32,
     pub source_height: u32,
-    /// Brightest channel value (scRGB).
+    /// Brightest channel value (scRGB; the SDR base for a gain map image).
     pub peak: f32,
     pub decode_ms: f32,
 }
 
 impl HdrImage {
     pub fn bytes(&self) -> usize {
-        self.rgba.len() * 2
+        self.rgba.len() * 2 + self.gain.as_ref().map_or(0, |g| g.data.len())
     }
 }
 
@@ -91,21 +102,19 @@ pub(crate) struct Linear {
     pub format: &'static str,
     /// Full-resolution stored size (orientation not applied).
     pub source: (u32, u32),
+    /// The gain map of a gain map image (stored orientation).
+    pub gain: Option<(GainImage, GainMapMeta)>,
 }
 
 /// Read and decode `path`.
 pub fn decode_file(path: &Path, target: &DecodeTarget) -> Result<HdrImage, String> {
     let t0 = Instant::now();
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut img = decode_bytes(&bytes, target)?;
+    let lin = decode_linear(&bytes, target)?;
+    drop(bytes); // (can be 100+ MB; not needed for the finish)
+    let mut img = finish(lin, target);
     img.decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
     Ok(img)
-}
-
-/// Decode an in-memory file.
-pub fn decode_bytes(bytes: &[u8], target: &DecodeTarget) -> Result<HdrImage, String> {
-    let lin = decode_linear(bytes, target)?;
-    Ok(finish(lin, target))
 }
 
 fn decode_linear(bytes: &[u8], target: &DecodeTarget) -> Result<Linear, String> {
@@ -148,6 +157,7 @@ pub(crate) fn from_codecs(bytes: &[u8], target: &DecodeTarget, kind: HdrKind) ->
         kind,
         format: d.format.extension(),
         source: (d.source_width, d.source_height),
+        gain: None,
     })
 }
 
@@ -182,13 +192,17 @@ pub(crate) fn fit_to(img: Rgb32f, alpha: Option<Plane>, target: &DecodeTarget, o
 
 /// Shared finish: fit, orientation, primaries to sRGB, alpha over a checkerboard, half floats.
 fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
-    let Linear { image, alpha, to_srgb, orientation, kind, format, source } = lin;
+    let Linear { image, alpha, to_srgb, orientation, kind, format, source, gain } = lin;
     let (image, alpha) = fit_to(image, alpha, target, orientation);
     let o = Orientation::from_exif(orientation);
     let (image, alpha) = if orientation > 1 { (image.into_oriented(o), alpha.map(|a| a.into_oriented(o))) } else { (image, alpha) };
     let alpha = alpha.filter(|a| a.width == image.width && a.height == image.height);
     let (w, h) = (image.width, image.height);
-    let identity = to_srgb == lightcraft_color::Mat3::IDENTITY.to_f32();
+    let identity_m = lightcraft_color::Mat3::IDENTITY.to_f32();
+    // a gain map applies in the base's own primaries: the shader converts after it
+    let (to_srgb, shader_m) = if gain.is_some() { (identity_m, to_srgb) } else { (to_srgb, identity_m) };
+    let identity = to_srgb == identity_m;
+    let gain = gain.map(|(g, meta)| gain_texture(&g, meta, o));
 
     let mut rgba = vec![0u16; w * h * 4];
     let mut row_peaks = vec![0f32; h];
@@ -221,6 +235,8 @@ fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
         width: w as u32,
         height: h as u32,
         rgba,
+        gain,
+        to_srgb: shader_m,
         kind,
         format,
         source_width: sw,
@@ -228,6 +244,21 @@ fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
         peak,
         decode_ms: 0.0,
     }
+}
+
+/// The gain map's codes for the GPU, oriented like the base.
+fn gain_texture(g: &GainImage, meta: GainMapMeta, o: Orientation) -> GainTexture {
+    if g.channels == 1 {
+        let img = Image::<u8>::from_fn(g.width, g.height, |x, y| g.data[y * g.width + x]);
+        let img = if o == Orientation::Normal { img } else { img.into_oriented(o) };
+        return GainTexture { width: img.width as u32, height: img.height as u32, channels: 1, data: img.data, meta };
+    }
+    let img = Image::<[u8; 4]>::from_fn(g.width, g.height, |x, y| {
+        let i = (y * g.width + x) * 3;
+        [g.data[i], g.data[i + 1], g.data[i + 2], 255]
+    });
+    let img = if o == Orientation::Normal { img } else { img.into_oriented(o) };
+    GainTexture { width: img.width as u32, height: img.height as u32, channels: 4, data: img.data.into_flattened(), meta }
 }
 
 /// The transparency checkerboard (dark, linear).
@@ -241,10 +272,10 @@ mod tests {
 
     #[test]
     fn fit_box_follows_orientation_and_texture_limit() {
-        let t = DecodeTarget { fit: Some((2000, 1000)), max_side: 16384, headroom: 4.0 };
+        let t = DecodeTarget { fit: Some((2000, 1000)), max_side: 16384, };
         assert_eq!(stored_box(&t, 1), (2000, 1000));
         assert_eq!(stored_box(&t, 6), (1000, 2000));
-        let t = DecodeTarget { fit: None, max_side: 8192, headroom: 4.0 };
+        let t = DecodeTarget { fit: None, max_side: 8192, };
         assert_eq!(stored_box(&t, 1), (8192, 8192));
     }
 
@@ -260,8 +291,9 @@ mod tests {
             kind: HdrKind::Pq,
             format: "png",
             source: (2, 1),
+            gain: None,
         };
-        let img = finish(lin, &DecodeTarget { fit: None, max_side: 16384, headroom: 4.0 });
+        let img = finish(lin, &DecodeTarget { fit: None, max_side: 16384, });
         assert_eq!((img.width, img.height), (1, 2));
         assert_eq!((img.source_width, img.source_height), (1, 2));
         assert_eq!(img.peak, 4.0);

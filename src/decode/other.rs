@@ -46,6 +46,7 @@ pub(crate) fn heif_hdr(bytes: &[u8], tf: Transfer, nclx: Nclx) -> Result<Linear,
         kind: if tf == Transfer::Pq { HdrKind::Pq } else { HdrKind::Hlg },
         format: "heic",
         source: (d.width, d.height),
+        gain: None,
     })
 }
 
@@ -113,6 +114,7 @@ pub(crate) fn exr(bytes: &[u8], _target: &DecodeTarget) -> Result<Linear, String
         kind: HdrKind::Linear,
         format: "exr",
         source: (w as u32, h as u32),
+        gain: None,
     })
 }
 
@@ -130,5 +132,6 @@ pub(crate) fn radiance(bytes: &[u8], _target: &DecodeTarget) -> Result<Linear, S
         kind: HdrKind::Linear,
         format: "hdr",
         source: (w as u32, h as u32),
+        gain: None,
     })
 }

@@ -37,10 +37,12 @@ fn main() -> ExitCode {
     }
 }
 
-/// `--check <file|dir>…`: decode headlessly at screen size and full size, report kind and timings.
+/// `--check [--fit-only] <file|dir>…`: decode headlessly at screen size (and full size), report
+/// kind and timings.
 fn check(args: &[String]) -> ExitCode {
+    let fit_only = args.iter().any(|a| a == "--fit-only");
     let mut paths: Vec<PathBuf> = Vec::new();
-    for a in args {
+    for a in args.iter().filter(|a| !a.starts_with("--")) {
         let p = PathBuf::from(a);
         if p.is_dir() {
             paths.extend(files::list(&p).0);
@@ -51,9 +53,10 @@ fn check(args: &[String]) -> ExitCode {
     let mut failed = 0;
     for p in &paths {
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let fit = DecodeTarget { fit: Some((2880, 1800)), max_side: 16384, headroom: 4.0 };
+        let fit = DecodeTarget { fit: Some((2880, 1800)), max_side: 16384 };
         let full = DecodeTarget { fit: None, ..fit };
-        match (decode::decode_file(p, &fit), decode::decode_file(p, &full)) {
+        let full_res = if fit_only { decode::decode_file(p, &fit) } else { decode::decode_file(p, &full) };
+        match (decode::decode_file(p, &fit), full_res) {
             (Ok(a), Ok(b)) => println!(
                 "{name:<28} {:<5} {:<24} {:>5}x{:<5} peak {:>6.2}  fit {:>4}x{:<4} {:>6.0} ms  full {:>6.0} ms",
                 a.format,

@@ -67,6 +67,7 @@ pub(crate) fn decode(bytes: &[u8], _target: &DecodeTarget) -> Result<Linear, Str
         },
         format: "avif",
         source: (w as u32, h as u32),
+        gain: None,
     })
 }
 

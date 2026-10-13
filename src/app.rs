@@ -4,16 +4,18 @@ use std::path::PathBuf;
 
 use egui::{Align2, Color32, Key as K, Pos2, Rect, Sense, Vec2};
 
-use crate::decode::DecodeTarget;
+use crate::decode::{DecodeTarget, gainmap};
 use crate::files;
 use crate::headroom;
 use crate::loader::{Key, Level, Loader};
 use crate::present::{Draw, Presenter};
 
 /// Decoded images kept in memory.
-const CACHE_BUDGET: usize = 1536 << 20;
+const CACHE_BUDGET: usize = 256 << 20;
 /// Neighbours decoded ahead on each side.
 const PREFETCH: usize = 2;
+/// Slideshow interval.
+const SLIDESHOW_SECONDS: f64 = 4.0;
 /// Display headroom (scRGB peak / SDR white) until the compositor reports one.
 const DEFAULT_HEADROOM: f32 = 4.0;
 
@@ -32,6 +34,7 @@ enum Action {
     ZoomIn,
     ZoomOut,
     Fullscreen,
+    Slideshow,
     Info,
     MenuBar,
     HeadroomUp,
@@ -55,6 +58,7 @@ impl Action {
             Action::ZoomIn => "Zoom In",
             Action::ZoomOut => "Zoom Out",
             Action::Fullscreen => "Full Screen",
+            Action::Slideshow => "Slideshow",
             Action::Info => "Image Info",
             Action::MenuBar => "Menu Bar",
             Action::HeadroomUp => "Brighter Highlights",
@@ -78,6 +82,7 @@ impl Action {
             Action::ZoomIn => "+",
             Action::ZoomOut => "−",
             Action::Fullscreen => "F",
+            Action::Slideshow => "S",
             Action::Info => "I",
             Action::MenuBar => "M",
             Action::HeadroomUp => "H",
@@ -104,6 +109,7 @@ impl Action {
             (Action::ZoomIn, p(K::Plus) || p(K::Equals)),
             (Action::ZoomOut, p(K::Minus)),
             (Action::Fullscreen, p(K::F) || p(K::F11)),
+            (Action::Slideshow, p(K::S)),
             (Action::Info, p(K::I)),
             (Action::MenuBar, p(K::M)),
             (Action::HeadroomUp, p(K::H) && !shift),
@@ -130,11 +136,11 @@ pub struct App {
     manual_headroom: Option<f32>,
     /// The display's headroom as the compositor reports it.
     probe: headroom::Probe,
-    /// Headroom the cached gain map images were rebuilt for.
-    applied_headroom: f32,
     show_info: bool,
     show_menu: bool,
     show_shortcuts: bool,
+    /// Slideshow: seconds per image, and when the current one appeared (`None` = off).
+    slideshow: Option<(f64, f64)>,
     /// Actions picked in the menu this frame (run after the menu closes).
     queued: Vec<Action>,
     /// Screen size in physical pixels: the `Fit` decode size.
@@ -160,10 +166,10 @@ impl App {
             center: Vec2::splat(0.5),
             manual_headroom,
             probe,
-            applied_headroom: 0.0,
             show_info: false,
             show_menu: true,
             show_shortcuts: false,
+            slideshow: std::env::var("HDRVIEW_SLIDESHOW").ok().and_then(|v| v.parse::<f64>().ok()).filter(|s| *s > 0.0).map(|s| (s, 0.0)),
             queued: Vec::new(),
             fit_box: None,
             last: None,
@@ -214,16 +220,6 @@ impl App {
         if self.presenter.as_ref().is_some_and(|p| p.hdr) { self.headroom() } else { 1.0 }
     }
 
-    /// Rebuild gain map images when the headroom moved (display brightness, user).
-    fn sync_headroom(&mut self) {
-        let h = self.effective_headroom();
-        if (h / self.applied_headroom - 1.0).abs() > 0.01 || self.applied_headroom == 0.0 {
-            if self.applied_headroom != 0.0 {
-                self.loader.invalidate(|_, img| img.kind.is_gain_map());
-            }
-            self.applied_headroom = h;
-        }
-    }
 
     fn target(&self, level: Level) -> DecodeTarget {
         DecodeTarget {
@@ -232,7 +228,6 @@ impl App {
                 Level::Full => None,
             },
             max_side: self.presenter.as_ref().map_or(8192, |p| p.max_side),
-            headroom: self.effective_headroom(),
         }
     }
 
@@ -288,6 +283,13 @@ impl App {
             Action::ZoomIn => self.zoom_by(1.25, None),
             Action::ZoomOut => self.zoom_by(0.8, None),
             Action::Fullscreen => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen)),
+            Action::Slideshow => {
+                let now = ctx.input(|i| i.time);
+                self.slideshow = match self.slideshow {
+                    Some(_) => None,
+                    None => Some((SLIDESHOW_SECONDS, now)),
+                };
+            }
             Action::Info => self.show_info = !self.show_info,
             Action::MenuBar => self.show_menu = !self.show_menu,
             Action::HeadroomUp => self.set_manual_headroom(Some(self.headroom() * 1.25)),
@@ -350,7 +352,6 @@ impl eframe::App for App {
         self.loader.poll();
         self.update_fit_box(&ctx);
         self.handle_keys(&ctx);
-        self.sync_headroom();
         self.update_title(&ctx);
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -362,10 +363,26 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.queued) {
             self.run(&ctx, a);
         }
+        self.advance_slideshow(&ctx);
     }
 }
 
 impl App {
+    /// Next image once the current one has been shown for the interval (counted from when it
+    /// appeared, so a slow decode doesn't shorten its turn).
+    fn advance_slideshow(&mut self, ctx: &egui::Context) {
+        let Some((interval, since)) = self.slideshow else { return };
+        let now = ctx.input(|i| i.time);
+        let shown = self.loader.get(Key { index: self.index, level: Level::Fit }).is_some() || self.loader.error(self.index).is_some();
+        if !shown {
+            self.slideshow = Some((interval, now));
+        } else if now - since >= interval {
+            self.go(1);
+            self.slideshow = Some((interval, now));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((interval - (now - since)).clamp(0.02, interval)));
+    }
+
     fn headroom_source(&self) -> &'static str {
         match (self.manual_headroom, self.probe.get()) {
             (Some(_), _) => "manual",
@@ -406,6 +423,7 @@ impl App {
                 self.item(ui, Action::ZoomOut, has);
                 ui.separator();
                 self.item(ui, Action::Fullscreen, true);
+                self.check_item(ui, Action::Slideshow, self.slideshow.is_some());
                 self.check_item(ui, Action::Info, self.show_info);
                 self.check_item(ui, Action::MenuBar, self.show_menu);
             });
@@ -474,6 +492,7 @@ impl App {
                     ("Fit / 100 %", "0  1  Double-click"),
                     ("Pan", "Drag"),
                     ("Full screen", "F  F11  (Esc leaves)"),
+                    ("Slideshow", "S"),
                     ("Image info", "I"),
                     ("Menu bar", "M"),
                     ("Highlight headroom", "H  Shift+H  (A = automatic)"),
@@ -627,7 +646,14 @@ impl App {
         let hdr = self.presenter.as_ref().is_some_and(|p| p.hdr);
         let lines = [
             format!("{}  ({}/{})", self.file_name(), self.index + 1, self.files.len()),
-            format!("{} × {}  {}  {}", img.source_width, img.source_height, img.format.to_uppercase(), img.kind.label()),
+            format!(
+                "{} × {}  {}  {}{}",
+                img.source_width,
+                img.source_height,
+                img.format.to_uppercase(),
+                img.kind.label(),
+                img.gain.as_ref().map_or(String::new(), |g| format!(", shown at {:.0} %", 100.0 * gainmap::weight(&g.meta, self.effective_headroom())))
+            ),
             format!("peak {:.2}× SDR white   decoded {}×{} in {:.0} ms", img.peak, img.width, img.height, img.decode_ms),
             format!("zoom {:.0} %{}", scale * 100.0, if loading_full { "  (loading full resolution…)" } else { "" }),
             format!(

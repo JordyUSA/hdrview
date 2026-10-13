@@ -1,6 +1,7 @@
 //! Draws scRGB half-float images through an egui-wgpu paint callback, so values above 1.0 reach
 //! an HDR (`Rgba16Float`, extended linear sRGB) surface as they are. Adapted from LightCraft's
-//! `lightcraft-hdr-display`: takes ready-made half floats and draws a UV sub-rectangle (zoom/pan).
+//! `lightcraft-hdr-display`: takes ready-made half floats, draws a UV sub-rectangle (zoom/pan),
+//! and combines a gain map image's base and map here, at the display's current headroom.
 
 use std::sync::Arc;
 
@@ -11,10 +12,19 @@ use crate::decode::HdrImage;
 const SHADER: &str = r"
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
-// x: display headroom (0 = unknown: no roll-off); y: 1 = SDR target (fit HDR into 0..1);
-// z: 1 = encode sRGB (an 8-bit non-sRGB target); uv: the texture rectangle shown (min, max)
-struct Params { misc: vec4<f32>, uv: vec4<f32> };
+// misc.x: display headroom (0 = unknown: no roll-off); misc.y: 1 = SDR target (fit HDR into
+// 0..1); misc.z: 1 = encode sRGB (an 8-bit non-sRGB target); uv: texture rectangle (min, max).
+// The gain map (ISO 21496-1, log2 gains): gain.x = 1 when present, gain.yz = base / alternate
+// headroom (log2), gain.w = 1 for a single-channel map (R8); m0..m2: base primaries → sRGB
+// rows, applied after the gain.
+struct Params {
+    misc: vec4<f32>, uv: vec4<f32>,
+    gmin: vec4<f32>, gmax: vec4<f32>, ginv_gamma: vec4<f32>, goff_base: vec4<f32>, goff_alt: vec4<f32>,
+    gain: vec4<f32>, m0: vec4<f32>, m1: vec4<f32>, m2: vec4<f32>,
+};
 @group(0) @binding(2) var<uniform> params: Params;
+@group(0) @binding(3) var gain_tex: texture_2d<f32>;
+@group(0) @binding(4) var gain_samp: sampler;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -53,9 +63,27 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
+// the gain map's weight for headroom `h` (linear): 0 = SDR base, 1 = full HDR rendition
+fn gain_weight(h: f32) -> f32 {
+    if (h <= 1.0) { return 0.0; }
+    let span = params.gain.z - params.gain.y;
+    if (abs(span) < 1e-6) { return select(0.0, 1.0, log2(h) >= params.gain.z); }
+    return clamp((log2(h) - params.gain.y) / span, 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
-    let c = max(textureSample(tex, samp, in.uv).rgb, vec3<f32>(0.0));
+    var c = textureSampleLevel(tex, samp, in.uv, 0.0).rgb;
+    if (params.gain.x > 0.5) {
+        let h = select(params.misc.x, 1.0, params.misc.y > 0.5);
+        let w = gain_weight(h);
+        let s = textureSampleLevel(gain_tex, gain_samp, in.uv, 0.0);
+        let code = clamp(select(s.rgb, s.rrr, params.gain.w > 0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+        let g = params.gmin.rgb + (params.gmax.rgb - params.gmin.rgb) * pow(code, params.ginv_gamma.rgb);
+        let lin = max((c + params.goff_base.rgb) * exp2(g * w) - params.goff_alt.rgb, vec3<f32>(0.0));
+        c = vec3<f32>(dot(params.m0.xyz, lin), dot(params.m1.xyz, lin), dot(params.m2.xyz, lin));
+    }
+    c = max(c, vec3<f32>(0.0));
     if (params.misc.y > 0.5) {
         let sdr = min(roll_off(c, 1.0), vec3<f32>(1.0));
         return vec4<f32>(select(sdr, srgb_encode(sdr), params.misc.z > 0.5), 1.0);
@@ -71,7 +99,29 @@ struct Resources {
     linear: wgpu::Sampler,
     nearest: wgpu::Sampler,
     params: wgpu::Buffer,
+    no_gain: wgpu::TextureView,
     current: Option<Current>,
+}
+
+/// Uniform floats (11 vec4s, see the shader's `Params`).
+const PARAMS_LEN: usize = 44;
+
+/// A sampled texture filled with `data` (tightly packed rows).
+fn texture(device: &wgpu::Device, queue: &wgpu::Queue, (w, h): (u32, u32), format: wgpu::TextureFormat, data: &[u8]) -> wgpu::Texture {
+    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    let t = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hdrview"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let bpp = format.block_copy_size(None).unwrap_or(4);
+    queue.write_texture(t.as_image_copy(), data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) }, size);
+    t
 }
 
 struct Current {
@@ -81,7 +131,7 @@ struct Current {
 }
 
 impl Resources {
-    fn new(device: &wgpu::Device, target: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, target: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("hdrview"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty, count: None };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -97,6 +147,15 @@ impl Resources {
                 ),
                 entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
                 entry(2, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                entry(
+                    3,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                entry(4, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
             ],
         });
         let pipeline_layout =
@@ -127,11 +186,21 @@ impl Resources {
         };
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hdrview"),
-            size: 32,
+            size: PARAMS_LEN as u64 * 4,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { pipeline, layout, linear: sampler(wgpu::FilterMode::Linear), nearest: sampler(wgpu::FilterMode::Nearest), params, current: None }
+        // stands in for the gain map of images without one
+        let no_gain = texture(device, queue, (1, 1), wgpu::TextureFormat::Rgba8Unorm, &[0, 0, 0, 255]);
+        Self {
+            pipeline,
+            layout,
+            linear: sampler(wgpu::FilterMode::Linear),
+            nearest: sampler(wgpu::FilterMode::Nearest),
+            params,
+            no_gain: no_gain.create_view(&Default::default()),
+            current: None,
+        }
     }
 
     /// Upload `img` unless it is already the current texture.
@@ -144,24 +213,17 @@ impl Resources {
         if w == 0 || h == 0 || w > max || h > max || img.rgba.len() < (w * h * 4) as usize {
             return;
         }
-        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("hdrview"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            texture.as_image_copy(),
-            bytemuck::cast_slice(&img.rgba),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: Some(h) },
-            size,
-        );
-        let view = texture.create_view(&Default::default());
+        let base = texture(device, queue, (w, h), wgpu::TextureFormat::Rgba16Float, bytemuck::cast_slice(&img.rgba));
+        let view = base.create_view(&Default::default());
+        let gain = img
+            .gain
+            .as_ref()
+            .filter(|g| g.width > 0 && g.height > 0 && g.width <= max && g.height <= max && g.data.len() >= (g.width * g.height * g.channels) as usize)
+            .map(|g| {
+                let format = if g.channels == 1 { wgpu::TextureFormat::R8Unorm } else { wgpu::TextureFormat::Rgba8Unorm };
+                texture(device, queue, (g.width, g.height), format, &g.data).create_view(&Default::default())
+            });
+        let gain_view = gain.as_ref().unwrap_or(&self.no_gain);
         let bind = |sampler: &wgpu::Sampler| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("hdrview"),
@@ -170,6 +232,9 @@ impl Resources {
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                     wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(gain_view) },
+                    // the gain map is always smooth (bilinear), like the decoders that apply it
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.linear) },
                 ],
             })
         };
@@ -202,8 +267,7 @@ impl CallbackTrait for Callback {
         if let Some(r) = resources.get_mut::<Resources>() {
             r.upload(device, queue, self.key, &self.image);
             let h = if self.headroom.is_finite() { self.headroom.max(0.0) } else { 0.0 };
-            let flag = |b: bool| if b { 1.0f32 } else { 0.0 };
-            let params = [h, flag(self.sdr), flag(self.encode_srgb), 0.0, self.uv[0], self.uv[1], self.uv[2], self.uv[3]];
+            let params = params(&self.image, h, self.sdr, self.encode_srgb, self.uv);
             queue.write_buffer(&r.params, 0, bytemuck::cast_slice(&params));
         }
         Vec::new()
@@ -219,6 +283,39 @@ impl CallbackTrait for Callback {
         pass.set_bind_group(0, if self.nearest { &c.bind_nearest } else { &c.bind_linear }, &[]);
         pass.draw(0..6, 0..1);
     }
+}
+
+/// The shader's uniforms for one draw (layout: the shader's `Params`).
+fn params(img: &HdrImage, headroom: f32, sdr: bool, encode_srgb: bool, uv: [f32; 4]) -> [f32; PARAMS_LEN] {
+    let flag = |b: bool| if b { 1.0f32 } else { 0.0 };
+    let v3 = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
+    let m = img.to_srgb;
+    let (gmin, gmax, ginv, gob, goa, gain) = match &img.gain {
+        Some(g) => {
+            let mt = &g.meta;
+            let inv = mt.gamma.map(|v| if v > 0.0 { 1.0 / v } else { 1.0 });
+            (mt.min, mt.max, inv, mt.base_offset, mt.alternate_offset, [1.0, mt.base_headroom, mt.alternate_headroom, flag(g.channels == 1)])
+        }
+        None => ([0.0; 3], [0.0; 3], [1.0; 3], [0.0; 3], [0.0; 3], [0.0; 4]),
+    };
+    let rows = [
+        [headroom, flag(sdr), flag(encode_srgb), 0.0],
+        uv,
+        v3(gmin, 0.0),
+        v3(gmax, 0.0),
+        v3(ginv, 0.0),
+        v3(gob, 0.0),
+        v3(goa, 0.0),
+        gain,
+        v3(m[0], 0.0),
+        v3(m[1], 0.0),
+        v3(m[2], 0.0),
+    ];
+    let mut out = [0f32; PARAMS_LEN];
+    for (o, r) in out.as_chunks_mut::<4>().0.iter_mut().zip(rows) {
+        *o = r;
+    }
+    out
 }
 
 /// One image draw: which texture, which part of it, how.
@@ -248,7 +345,7 @@ impl Presenter {
     pub fn new(render_state: Option<&RenderState>) -> Option<Presenter> {
         let rs = render_state?;
         let format = rs.target_format;
-        rs.renderer.write().callback_resources.insert(Resources::new(&rs.device, format));
+        rs.renderer.write().callback_resources.insert(Resources::new(&rs.device, &rs.queue, format));
         let hdr = format == wgpu::TextureFormat::Rgba16Float;
         log::info!(
             "surface {format:?} on {:?}: {}",
@@ -270,5 +367,127 @@ impl Presenter {
             nearest: d.nearest,
         };
         painter.add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::{GainTexture, HdrKind};
+    use lightcraft_codecs::gainmap::{GainImage, GainMapMeta};
+
+    /// Render `img` offscreen (1 texel per pixel) and read back the scRGB values.
+    fn render(img: &HdrImage, headroom: f32) -> Option<Vec<[f32; 3]>> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let mut r = Resources::new(&device, &queue, format);
+        r.upload(&device, &queue, 1, img);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let p = params(img, headroom, false, false, [0.0, 0.0, 1.0, 1.0]);
+        queue.write_buffer(&r.params, 0, bytemuck::cast_slice(&p));
+        let row = 256u32; // bytes_per_row alignment
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * img.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let view = target.create_view(&Default::default());
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&r.pipeline);
+            pass.set_bind_group(0, &r.current.as_ref()?.bind_linear, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+            wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = readback.slice(..).get_mapped_range().ok()?.to_vec();
+        let mut out = Vec::new();
+        for y in 0..img.height as usize {
+            for x in 0..img.width as usize {
+                let px: &[u16] = bytemuck::cast_slice(&data[y * row as usize + x * 8..][..8]);
+                out.push([0, 1, 2].map(|c| half::f16::from_bits(px[c]).to_f32()));
+            }
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn gpu_gain_map_matches_lightcraft_cpu() {
+        let (w, h) = (3usize, 2usize);
+        let base: Vec<[f32; 3]> = vec![[0.05, 0.2, 0.9], [0.5, 0.5, 0.5], [1.0, 0.8, 0.1], [0.0, 0.01, 0.3], [0.7, 0.2, 0.25], [0.95, 0.95, 0.95]];
+        let codes = vec![0u8, 60, 128, 200, 255, 90];
+        let meta = GainMapMeta { max: [2.5; 3], gamma: [1.3; 3], alternate_headroom: 2.0, ..Default::default() };
+        let to_srgb = lightcraft_color::DISPLAY_P3.to_space(&lightcraft_color::SRGB).to_f32();
+        let img = HdrImage {
+            width: w as u32,
+            height: h as u32,
+            rgba: base.iter().flat_map(|p| [p[0], p[1], p[2], 1.0]).map(|v| half::f16::from_f32(v).to_bits()).collect(),
+            gain: Some(GainTexture { width: w as u32, height: h as u32, channels: 1, data: codes.clone(), meta }),
+            to_srgb,
+            kind: HdrKind::GainMap { alternate: 4.0 },
+            format: "jpg",
+            source_width: w as u32,
+            source_height: h as u32,
+            peak: 1.0,
+            decode_ms: 0.0,
+        };
+        let headroom = 2.0; // weight 0.5
+        let Some(gpu) = render(&img, headroom) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        // CPU reference: LightCraft's gain map maths on the f16-rounded base, then P3 → sRGB
+        let mut cpu: Vec<[f32; 3]> = base.iter().map(|p| p.map(|v| half::f16::from_f32(v).to_f32())).collect();
+        let gain = GainImage { width: w, height: h, channels: 1, data: codes };
+        lightcraft_codecs::gainmap::apply(&mut cpu, w, h, &gain, &meta, crate::decode::gainmap::weight(&meta, headroom)).unwrap();
+        for (i, (g, c)) in gpu.iter().zip(&cpu).enumerate() {
+            let c = crate::decode::hdr_tf::mat_apply(&to_srgb, *c).map(|v| v.max(0.0));
+            // the roll-off eases pixels whose brightest channel passes 0.8 × headroom, scaling all
+            // three alike (hue kept): compare those by their ratios, the rest exactly
+            let m = c[0].max(c[1]).max(c[2]);
+            if m < 0.8 * headroom {
+                for k in 0..3 {
+                    assert!((g[k] - c[k]).abs() <= 2e-3 + c[k] * 2e-3, "pixel {i} ch {k}: gpu {g:?} cpu {c:?}");
+                }
+            } else {
+                let s = g[0].max(g[1]).max(g[2]) / m;
+                assert!(s < 1.0 && (0..3).all(|k| (g[k] - c[k] * s).abs() <= 3e-3), "pixel {i}: gpu {g:?} cpu {c:?}");
+            }
+        }
+        // and at headroom 1 (SDR) the shader shows the base alone (a mid grey: below the knee)
+        let sdr = render(&img, 1.0).unwrap();
+        let grey = crate::decode::hdr_tf::mat_apply(&to_srgb, img_base(&img, 1));
+        assert!((0..3).all(|k| (sdr[1][k] - grey[k]).abs() < 2e-3), "{:?} vs {grey:?}", sdr[1]);
+    }
+
+    fn img_base(img: &HdrImage, i: usize) -> [f32; 3] {
+        [0, 1, 2].map(|c| half::f16::from_bits(img.rgba[i * 4 + c]).to_f32())
     }
 }
