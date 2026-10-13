@@ -1,4 +1,4 @@
-//! The viewer window: one image, zoom/pan, keyboard navigation, info overlay.
+//! The viewer window: menu bar, one image, zoom/pan, keyboard navigation, info overlay.
 
 use std::path::PathBuf;
 
@@ -6,6 +6,7 @@ use egui::{Align2, Color32, Key as K, Pos2, Rect, Sense, Vec2};
 
 use crate::decode::DecodeTarget;
 use crate::files;
+use crate::headroom;
 use crate::loader::{Key, Level, Loader};
 use crate::present::{Draw, Presenter};
 
@@ -13,8 +14,108 @@ use crate::present::{Draw, Presenter};
 const CACHE_BUDGET: usize = 1536 << 20;
 /// Neighbours decoded ahead on each side.
 const PREFETCH: usize = 2;
-/// Default display headroom (scRGB peak / SDR white). Linux reports none.
+/// Display headroom (scRGB peak / SDR white) until the compositor reports one.
 const DEFAULT_HEADROOM: f32 = 4.0;
+
+/// Everything the menu bar and the keyboard can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Open,
+    OpenFolder,
+    Quit,
+    Prev,
+    Next,
+    First,
+    Last,
+    Fit,
+    Actual,
+    ZoomIn,
+    ZoomOut,
+    Fullscreen,
+    Info,
+    MenuBar,
+    HeadroomUp,
+    HeadroomDown,
+    HeadroomAuto,
+    Shortcuts,
+}
+
+impl Action {
+    fn label(self) -> &'static str {
+        match self {
+            Action::Open => "Open…",
+            Action::OpenFolder => "Open Folder…",
+            Action::Quit => "Quit",
+            Action::Prev => "Previous",
+            Action::Next => "Next",
+            Action::First => "First",
+            Action::Last => "Last",
+            Action::Fit => "Fit to Window",
+            Action::Actual => "Actual Size (100 %)",
+            Action::ZoomIn => "Zoom In",
+            Action::ZoomOut => "Zoom Out",
+            Action::Fullscreen => "Full Screen",
+            Action::Info => "Image Info",
+            Action::MenuBar => "Menu Bar",
+            Action::HeadroomUp => "Brighter Highlights",
+            Action::HeadroomDown => "Dimmer Highlights",
+            Action::HeadroomAuto => "Automatic (from display)",
+            Action::Shortcuts => "Keyboard Shortcuts",
+        }
+    }
+
+    fn shortcut(self) -> &'static str {
+        match self {
+            Action::Open => "Ctrl+O",
+            Action::OpenFolder => "Ctrl+Shift+O",
+            Action::Quit => "Q",
+            Action::Prev => "←",
+            Action::Next => "→",
+            Action::First => "Home",
+            Action::Last => "End",
+            Action::Fit => "0",
+            Action::Actual => "1",
+            Action::ZoomIn => "+",
+            Action::ZoomOut => "−",
+            Action::Fullscreen => "F",
+            Action::Info => "I",
+            Action::MenuBar => "M",
+            Action::HeadroomUp => "H",
+            Action::HeadroomDown => "Shift+H",
+            Action::HeadroomAuto => "A",
+            Action::Shortcuts => "F1",
+        }
+    }
+
+    /// The actions whose keys were pressed this frame.
+    fn pressed(i: &egui::InputState) -> Vec<Action> {
+        let p = |k| i.key_pressed(k);
+        let (cmd, shift) = (i.modifiers.command, i.modifiers.shift);
+        [
+            (Action::Open, p(K::O) && cmd && !shift),
+            (Action::OpenFolder, p(K::O) && cmd && shift),
+            (Action::Quit, p(K::Q)),
+            (Action::Prev, p(K::ArrowLeft) || p(K::Backspace) || p(K::PageUp)),
+            (Action::Next, p(K::ArrowRight) || p(K::Space) || p(K::PageDown)),
+            (Action::First, p(K::Home)),
+            (Action::Last, p(K::End)),
+            (Action::Fit, p(K::Num0)),
+            (Action::Actual, p(K::Num1)),
+            (Action::ZoomIn, p(K::Plus) || p(K::Equals)),
+            (Action::ZoomOut, p(K::Minus)),
+            (Action::Fullscreen, p(K::F) || p(K::F11)),
+            (Action::Info, p(K::I)),
+            (Action::MenuBar, p(K::M)),
+            (Action::HeadroomUp, p(K::H) && !shift),
+            (Action::HeadroomDown, p(K::H) && shift),
+            (Action::HeadroomAuto, p(K::A)),
+            (Action::Shortcuts, p(K::F1)),
+        ]
+        .into_iter()
+        .filter_map(|(a, on)| on.then_some(a))
+        .collect()
+    }
+}
 
 pub struct App {
     files: Vec<PathBuf>,
@@ -25,8 +126,17 @@ pub struct App {
     scale: Option<f32>,
     /// The source point (0..1) at the centre of the view.
     center: Vec2,
-    headroom: f32,
+    /// Headroom the user set (`None`: follow the display).
+    manual_headroom: Option<f32>,
+    /// The display's headroom as the compositor reports it.
+    probe: headroom::Probe,
+    /// Headroom the cached gain map images were rebuilt for.
+    applied_headroom: f32,
     show_info: bool,
+    show_menu: bool,
+    show_shortcuts: bool,
+    /// Actions picked in the menu this frame (run after the menu closes).
+    queued: Vec<Action>,
     /// Screen size in physical pixels: the `Fit` decode size.
     fit_box: Option<(u32, u32)>,
     /// Geometry of the last frame (keyboard zoom needs it).
@@ -38,7 +148,9 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let presenter = Presenter::new(cc.wgpu_render_state.as_ref());
-        let headroom = std::env::var("HDRVIEW_HEADROOM").ok().and_then(|v| v.parse().ok()).filter(|h: &f32| *h >= 1.0).unwrap_or(DEFAULT_HEADROOM);
+        let manual_headroom = std::env::var("HDRVIEW_HEADROOM").ok().and_then(|v| v.parse().ok()).filter(|h: &f32| *h >= 1.0);
+        let ctx = cc.egui_ctx.clone();
+        let probe = headroom::spawn(move || ctx.request_repaint());
         let mut app = App {
             files: Vec::new(),
             index: 0,
@@ -46,8 +158,13 @@ impl App {
             presenter,
             scale: None,
             center: Vec2::splat(0.5),
-            headroom,
+            manual_headroom,
+            probe,
+            applied_headroom: 0.0,
             show_info: false,
+            show_menu: true,
+            show_shortcuts: false,
+            queued: Vec::new(),
             fit_box: None,
             last: None,
             title: String::new(),
@@ -87,9 +204,25 @@ impl App {
         }
     }
 
-    /// The display's headroom as the decoders and shader see it (SDR surface: none).
+    /// The headroom in use: the user's, else the display's, else a guess.
+    fn headroom(&self) -> f32 {
+        self.manual_headroom.or(self.probe.get()).unwrap_or(DEFAULT_HEADROOM)
+    }
+
+    /// The headroom as the decoders and shader see it (an SDR surface has none).
     fn effective_headroom(&self) -> f32 {
-        if self.presenter.as_ref().is_some_and(|p| p.hdr) { self.headroom } else { 1.0 }
+        if self.presenter.as_ref().is_some_and(|p| p.hdr) { self.headroom() } else { 1.0 }
+    }
+
+    /// Rebuild gain map images when the headroom moved (display brightness, user).
+    fn sync_headroom(&mut self) {
+        let h = self.effective_headroom();
+        if (h / self.applied_headroom - 1.0).abs() > 0.01 || self.applied_headroom == 0.0 {
+            if self.applied_headroom != 0.0 {
+                self.loader.invalidate(|_, img| img.kind.is_gain_map());
+            }
+            self.applied_headroom = h;
+        }
     }
 
     fn target(&self, level: Level) -> DecodeTarget {
@@ -123,74 +256,64 @@ impl App {
         self.loader.want(&keys, |l| if l == Level::Fit { targets.0 } else { targets.1 });
     }
 
-    fn set_headroom(&mut self, h: f32) {
-        self.headroom = h.clamp(1.0, 64.0);
-        // gain maps are rebuilt for the new headroom; everything else is unaffected
-        self.loader.invalidate(|_, img| img.kind.is_gain_map());
+    fn set_manual_headroom(&mut self, h: Option<f32>) {
+        self.manual_headroom = h.map(|h| h.clamp(1.0, 100.0));
+    }
+
+    fn run(&mut self, ctx: &egui::Context, action: Action) {
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        match action {
+            Action::Open => {
+                let dir = self.files.get(self.index).and_then(|p| p.parent()).map(PathBuf::from);
+                let mut dialog = rfd::FileDialog::new().add_filter("Images", files::EXTENSIONS);
+                if let Some(d) = dir {
+                    dialog = dialog.set_directory(d);
+                }
+                if let Some(p) = dialog.pick_file() {
+                    self.open(&p);
+                }
+            }
+            Action::OpenFolder => {
+                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    self.open(&p);
+                }
+            }
+            Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Action::Prev => self.go(-1),
+            Action::Next => self.go(1),
+            Action::First => self.go_to(0),
+            Action::Last => self.go_to(self.files.len().saturating_sub(1)),
+            Action::Fit => self.reset_view(),
+            Action::Actual => self.scale = Some(1.0),
+            Action::ZoomIn => self.zoom_by(1.25, None),
+            Action::ZoomOut => self.zoom_by(0.8, None),
+            Action::Fullscreen => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen)),
+            Action::Info => self.show_info = !self.show_info,
+            Action::MenuBar => self.show_menu = !self.show_menu,
+            Action::HeadroomUp => self.set_manual_headroom(Some(self.headroom() * 1.25)),
+            Action::HeadroomDown => self.set_manual_headroom(Some(self.headroom() / 1.25)),
+            Action::HeadroomAuto => self.set_manual_headroom(None),
+            Action::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
+        }
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        let (prev, next, home, end, fit, one, zin, zout, info, hup, hdown, full, esc, quit, open) = ctx.input(|i| {
-            let p = |k| i.key_pressed(k);
-            (
-                p(K::ArrowLeft) || p(K::Backspace) || p(K::PageUp),
-                p(K::ArrowRight) || p(K::Space) || p(K::PageDown),
-                p(K::Home),
-                p(K::End),
-                p(K::Num0),
-                p(K::Num1),
-                p(K::Plus) || p(K::Equals),
-                p(K::Minus),
-                p(K::I),
-                p(K::H) && !i.modifiers.shift,
-                p(K::H) && i.modifiers.shift,
-                p(K::F) || p(K::F11),
-                p(K::Escape),
-                p(K::Q),
-                p(K::O) && i.modifiers.command,
-            )
-        });
-        if prev {
-            self.go(-1);
-        }
-        if next {
-            self.go(1);
-        }
-        if home {
-            self.go_to(0);
-        }
-        if end {
-            self.go_to(self.files.len().saturating_sub(1));
-        }
-        if fit {
-            self.reset_view();
-        }
-        if one {
-            self.scale = Some(1.0);
-        }
-        if zin || zout {
-            self.zoom_by(if zin { 1.25 } else { 0.8 }, None);
-        }
-        if info {
-            self.show_info = !self.show_info;
-        }
-        if hup {
-            self.set_headroom(self.headroom * 1.25);
-        }
-        if hdown {
-            self.set_headroom(self.headroom / 1.25);
+        // typing into a widget (the headroom field) isn't a shortcut
+        if ctx.egui_wants_keyboard_input() {
+            return;
         }
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        if full {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        if ctx.input(|i| i.key_pressed(K::Escape)) {
+            if self.show_shortcuts {
+                self.show_shortcuts = false;
+            } else if fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
-        if esc && fullscreen {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        } else if esc || quit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if open && let Some(p) = rfd::FileDialog::new().add_filter("Images", files::EXTENSIONS).pick_file() {
-            self.open(&p);
+        for a in ctx.input(Action::pressed) {
+            self.run(ctx, a);
         }
     }
 
@@ -227,13 +350,146 @@ impl eframe::App for App {
         self.loader.poll();
         self.update_fit_box(&ctx);
         self.handle_keys(&ctx);
+        self.sync_headroom();
         self.update_title(&ctx);
 
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if self.show_menu && !fullscreen {
+            egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| self.view(ui));
+        self.shortcuts_window(&ctx);
+        for a in std::mem::take(&mut self.queued) {
+            self.run(&ctx, a);
+        }
     }
 }
 
 impl App {
+    fn headroom_source(&self) -> &'static str {
+        match (self.manual_headroom, self.probe.get()) {
+            (Some(_), _) => "manual",
+            (None, Some(_)) => "from display",
+            (None, None) => "assumed",
+        }
+    }
+
+    /// A menu entry for `a`: picked actions run after the frame's UI.
+    fn item(&mut self, ui: &mut egui::Ui, a: Action, enabled: bool) {
+        if ui.add_enabled(enabled, egui::Button::new(a.label()).shortcut_text(a.shortcut())).clicked() {
+            self.queued.push(a);
+            ui.close();
+        }
+    }
+
+    fn check_item(&mut self, ui: &mut egui::Ui, a: Action, on: bool) {
+        let text = format!("{} {}", if on { "☑" } else { "☐" }, a.label());
+        if ui.add(egui::Button::new(text).shortcut_text(a.shortcut())).clicked() {
+            self.queued.push(a);
+            ui.close();
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let has = !self.files.is_empty();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                self.item(ui, Action::Open, true);
+                self.item(ui, Action::OpenFolder, true);
+                ui.separator();
+                self.item(ui, Action::Quit, true);
+            });
+            ui.menu_button("View", |ui| {
+                self.item(ui, Action::Fit, has);
+                self.item(ui, Action::Actual, has);
+                self.item(ui, Action::ZoomIn, has);
+                self.item(ui, Action::ZoomOut, has);
+                ui.separator();
+                self.item(ui, Action::Fullscreen, true);
+                self.check_item(ui, Action::Info, self.show_info);
+                self.check_item(ui, Action::MenuBar, self.show_menu);
+            });
+            ui.menu_button("Go", |ui| {
+                self.item(ui, Action::Prev, has);
+                self.item(ui, Action::Next, has);
+                ui.separator();
+                self.item(ui, Action::First, has);
+                self.item(ui, Action::Last, has);
+            });
+            ui.menu_button("HDR", |ui| self.hdr_menu(ui));
+            ui.menu_button("Help", |ui| {
+                self.item(ui, Action::Shortcuts, true);
+                ui.separator();
+                ui.label(format!("hdrview {}", env!("CARGO_PKG_VERSION")));
+            });
+            // right side: the file and the HDR state, at a glance
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let hdr = self.presenter.as_ref().is_some_and(|p| p.hdr);
+                let badge = if hdr { format!("HDR {:.1}×", self.headroom()) } else { "SDR".into() };
+                ui.label(egui::RichText::new(badge).color(if hdr { Color32::from_rgb(255, 200, 80) } else { Color32::GRAY }));
+                if has {
+                    ui.label(egui::RichText::new(format!("{}  {}/{}", self.file_name(), self.index + 1, self.files.len())).color(Color32::GRAY));
+                }
+            });
+        });
+    }
+
+    fn hdr_menu(&mut self, ui: &mut egui::Ui) {
+        let hdr = self.presenter.as_ref().is_some_and(|p| p.hdr);
+        ui.label(if hdr { "Output: HDR (scRGB surface)" } else { "Output: SDR (no HDR surface offered)" });
+        ui.separator();
+        ui.label("Highlight headroom (peak ÷ SDR white):");
+        let auto = self.manual_headroom.is_none();
+        let auto_text = match self.probe.get() {
+            Some(h) => format!("Automatic: display reports {h:.2}×"),
+            None => format!("Automatic: not reported, using {DEFAULT_HEADROOM}×"),
+        };
+        if ui.radio(auto, auto_text).clicked() {
+            self.queued.push(Action::HeadroomAuto);
+        }
+        let mut manual = self.headroom();
+        ui.horizontal(|ui| {
+            if ui.radio(!auto, "Manual").clicked() && auto {
+                self.manual_headroom = Some(manual);
+            }
+            let slider = egui::Slider::new(&mut manual, 1.0..=100.0).logarithmic(true).suffix("×").max_decimals(2);
+            if ui.add(slider).changed() {
+                self.manual_headroom = Some(manual);
+            }
+        });
+        ui.separator();
+        self.item(ui, Action::HeadroomUp, hdr);
+        self.item(ui, Action::HeadroomDown, hdr);
+        self.item(ui, Action::HeadroomAuto, hdr && !auto);
+    }
+
+    fn shortcuts_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_shortcuts;
+        egui::Window::new("Keyboard Shortcuts").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Grid::new("keys").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
+                let rows = [
+                    ("Previous / next", "← →  Backspace Space  PgUp PgDn"),
+                    ("First / last", "Home  End"),
+                    ("Zoom", "Mouse wheel (at cursor)  + −"),
+                    ("Fit / 100 %", "0  1  Double-click"),
+                    ("Pan", "Drag"),
+                    ("Full screen", "F  F11  (Esc leaves)"),
+                    ("Image info", "I"),
+                    ("Menu bar", "M"),
+                    ("Highlight headroom", "H  Shift+H  (A = automatic)"),
+                    ("Open file / folder", "Ctrl+O  Ctrl+Shift+O"),
+                    ("Quit", "Q  Esc"),
+                ];
+                for (what, keys) in rows {
+                    ui.label(what);
+                    ui.label(egui::RichText::new(keys).monospace());
+                    ui.end_row();
+                }
+            });
+        });
+        self.show_shortcuts = open;
+    }
+
     /// The screen-size decode box: the monitor, in physical pixels (the window until the
     /// monitor is known; Wayland reports it a few frames in). Growing it re-decodes those.
     fn update_fit_box(&mut self, ctx: &egui::Context) {
@@ -375,9 +631,10 @@ impl App {
             format!("peak {:.2}× SDR white   decoded {}×{} in {:.0} ms", img.peak, img.width, img.height, img.decode_ms),
             format!("zoom {:.0} %{}", scale * 100.0, if loading_full { "  (loading full resolution…)" } else { "" }),
             format!(
-                "display: {}   headroom {:.2}× (H / Shift+H)",
+                "display: {}   headroom {:.2}× ({})",
                 if hdr { "HDR" } else { "SDR" },
-                self.headroom
+                self.headroom(),
+                self.headroom_source()
             ),
         ];
         let text = lines.join("\n");

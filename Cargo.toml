@@ -29,8 +29,18 @@ rfd = "0.17"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
-avif-parse = { version = "1", optional = true }
-dav1d = { version = "0.10", optional = true }
+# the display's HDR headroom from the compositor (wp_color_manager_v1)
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
+[dependencies.avif-parse]
+version = "1"
+optional = true
+
+[dependencies.dav1d]
+version = "0.10"
+optional = true
 
 [features]
 default = []

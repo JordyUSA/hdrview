@@ -3,6 +3,7 @@
 mod app;
 mod decode;
 mod files;
+mod headroom;
 mod loader;
 mod present;
 

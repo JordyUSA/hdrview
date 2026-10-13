@@ -1261,6 +1261,8 @@ dependencies = [
  "png",
  "rayon",
  "rfd",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
 ]
 
