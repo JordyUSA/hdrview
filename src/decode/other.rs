@@ -8,6 +8,7 @@ use super::hdr_tf::{self, Transfer};
 use super::nclx::Nclx;
 use super::{DecodeTarget, HdrKind, Linear, from_codecs};
 
+
 /// A PQ/HLG HEIC: lightcraft-heif gives full-range 16-bit RGB in the file's primaries.
 pub(crate) fn heif_hdr(bytes: &[u8], tf: Transfer, nclx: Nclx) -> Result<Linear, String> {
     let d = lightcraft_heif::decode(bytes, &lightcraft_heif::Options::default()).map_err(|e| e.to_string())?;
@@ -47,6 +48,7 @@ pub(crate) fn heif_hdr(bytes: &[u8], tf: Transfer, nclx: Nclx) -> Result<Linear,
         format: "heic",
         source: (d.width, d.height),
         gain: None,
+        animation: None,
     })
 }
 
@@ -115,6 +117,7 @@ pub(crate) fn exr(bytes: &[u8], _target: &DecodeTarget) -> Result<Linear, String
         format: "exr",
         source: (w as u32, h as u32),
         gain: None,
+        animation: None,
     })
 }
 
@@ -133,5 +136,6 @@ pub(crate) fn radiance(bytes: &[u8], _target: &DecodeTarget) -> Result<Linear, S
         format: "hdr",
         source: (w as u32, h as u32),
         gain: None,
+        animation: None,
     })
 }

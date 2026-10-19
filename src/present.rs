@@ -13,7 +13,8 @@ const SHADER: &str = r"
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 // misc.x: display headroom (0 = unknown: no roll-off); misc.y: 1 = SDR target (fit HDR into
-// 0..1); misc.z: 1 = encode sRGB (an 8-bit non-sRGB target); uv: texture rectangle (min, max).
+// 0..1); misc.z: 1 = encode sRGB (an 8-bit non-sRGB target); misc.w: quarter turns clockwise the
+// image is shown rotated by; uv: the rectangle shown, in the rotated image (min, max).
 // The gain map (ISO 21496-1, log2 gains): gain.x = 1 when present, gain.yz = base / alternate
 // headroom (log2), gain.w = 1 for a single-channel map (R8); m0..m2: base primaries → sRGB
 // rows, applied after the gain.
@@ -42,7 +43,14 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VOut {
     let t = vec2<f32>((xy.x + 1.0) * 0.5, (1.0 - xy.y) * 0.5);
     var out: VOut;
     out.pos = vec4<f32>(xy, 0.0, 1.0);
-    out.uv = mix(params.uv.xy, params.uv.zw, t);
+    let d = mix(params.uv.xy, params.uv.zw, t);
+    // the rotated picture's point d is the texture's:
+    switch (u32(params.misc.w + 0.5) % 4u) {
+        case 1u: { out.uv = vec2<f32>(d.y, 1.0 - d.x); }
+        case 2u: { out.uv = vec2<f32>(1.0 - d.x, 1.0 - d.y); }
+        case 3u: { out.uv = vec2<f32>(1.0 - d.y, d.x); }
+        default: { out.uv = d; }
+    }
     return out;
 }
 
@@ -126,6 +134,8 @@ fn texture(device: &wgpu::Device, queue: &wgpu::Queue, (w, h): (u32, u32), forma
 
 struct Current {
     key: u64,
+    /// An animation's texture and the frame it holds (rewritten in place as the frame changes).
+    frames: Option<(wgpu::Texture, usize)>,
     bind_linear: wgpu::BindGroup,
     bind_nearest: wgpu::BindGroup,
 }
@@ -203,17 +213,31 @@ impl Resources {
         }
     }
 
-    /// Upload `img` unless it is already the current texture.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: u64, img: &HdrImage) {
-        if self.current.as_ref().is_some_and(|c| c.key == key) {
+    /// Upload `img` (frame `frame` of an animation) unless it is already the current texture.
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: u64, img: &HdrImage, frame: usize) {
+        let (w, h) = (img.width, img.height);
+        let anim = img.animation.as_ref().filter(|a| a.frames.iter().all(|f| f.len() == (w * h * 4) as usize));
+        let frame = anim.map_or(0, |a| frame.min(a.frames.len().saturating_sub(1)));
+        if let Some(c) = self.current.as_mut().filter(|c| c.key == key) {
+            if let (Some(a), Some((t, shown))) = (anim, c.frames.as_mut())
+                && *shown != frame
+            {
+                let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+                let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) };
+                queue.write_texture(t.as_image_copy(), &a.frames[frame], layout, size);
+                *shown = frame;
+            }
             return;
         }
         let max = device.limits().max_texture_dimension_2d;
-        let (w, h) = (img.width, img.height);
         if w == 0 || h == 0 || w > max || h > max || img.rgba.len() < (w * h * 4) as usize {
             return;
         }
-        let base = texture(device, queue, (w, h), wgpu::TextureFormat::Rgba16Float, bytemuck::cast_slice(&img.rgba));
+        // an animation's frames are 8-bit sRGB: the GPU decodes them to linear as it samples
+        let base = match anim {
+            Some(a) => texture(device, queue, (w, h), wgpu::TextureFormat::Rgba8UnormSrgb, &a.frames[frame]),
+            None => texture(device, queue, (w, h), wgpu::TextureFormat::Rgba16Float, bytemuck::cast_slice(&img.rgba)),
+        };
         let view = base.create_view(&Default::default());
         let gain = img
             .gain
@@ -239,15 +263,17 @@ impl Resources {
             })
         };
         let (bind_linear, bind_nearest) = (bind(&self.linear), bind(&self.nearest));
-        self.current = Some(Current { key, bind_linear, bind_nearest });
+        self.current = Some(Current { key, frames: anim.map(|_| (base, frame)), bind_linear, bind_nearest });
     }
 }
 
 struct Callback {
     key: u64,
     image: Arc<HdrImage>,
-    /// Texture rectangle shown: min x, min y, max x, max y (0..1).
+    frame: usize,
+    /// Rectangle shown, in the rotated image: min x, min y, max x, max y (0..1).
     uv: [f32; 4],
+    rotation: u8,
     headroom: f32,
     sdr: bool,
     encode_srgb: bool,
@@ -265,9 +291,9 @@ impl CallbackTrait for Callback {
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(r) = resources.get_mut::<Resources>() {
-            r.upload(device, queue, self.key, &self.image);
+            r.upload(device, queue, self.key, &self.image, self.frame);
             let h = if self.headroom.is_finite() { self.headroom.max(0.0) } else { 0.0 };
-            let params = params(&self.image, h, self.sdr, self.encode_srgb, self.uv);
+            let params = params(&self.image, h, self.sdr, self.encode_srgb, self.uv, self.rotation);
             queue.write_buffer(&r.params, 0, bytemuck::cast_slice(&params));
         }
         Vec::new()
@@ -286,7 +312,7 @@ impl CallbackTrait for Callback {
 }
 
 /// The shader's uniforms for one draw (layout: the shader's `Params`).
-fn params(img: &HdrImage, headroom: f32, sdr: bool, encode_srgb: bool, uv: [f32; 4]) -> [f32; PARAMS_LEN] {
+fn params(img: &HdrImage, headroom: f32, sdr: bool, encode_srgb: bool, uv: [f32; 4], rotation: u8) -> [f32; PARAMS_LEN] {
     let flag = |b: bool| if b { 1.0f32 } else { 0.0 };
     let v3 = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
     let m = img.to_srgb;
@@ -299,7 +325,7 @@ fn params(img: &HdrImage, headroom: f32, sdr: bool, encode_srgb: bool, uv: [f32;
         None => ([0.0; 3], [0.0; 3], [1.0; 3], [0.0; 3], [0.0; 3], [0.0; 4]),
     };
     let rows = [
-        [headroom, flag(sdr), flag(encode_srgb), 0.0],
+        [headroom, flag(sdr), flag(encode_srgb), f32::from(rotation % 4)],
         uv,
         v3(gmin, 0.0),
         v3(gmax, 0.0),
@@ -323,8 +349,12 @@ pub struct Draw<'a> {
     /// Unique per decoded image: the texture is uploaded once per key.
     pub key: u64,
     pub image: &'a Arc<HdrImage>,
-    /// Texture rectangle shown: min x, min y, max x, max y (0..1).
+    /// The animation frame to show (0 for a still).
+    pub frame: usize,
+    /// Rectangle shown, in the image as rotated: min x, min y, max x, max y (0..1).
     pub uv: [f32; 4],
+    /// Quarter turns clockwise to show the image rotated by.
+    pub rotation: u8,
     /// Display headroom for the highlight roll-off (0 = unknown).
     pub headroom: f32,
     /// Sample nearest (magnified past 2:1).
@@ -360,7 +390,9 @@ impl Presenter {
         let cb = Callback {
             key: d.key,
             image: d.image.clone(),
+            frame: d.frame,
             uv: d.uv,
+            rotation: d.rotation,
             headroom: if self.hdr { d.headroom } else { 0.0 },
             sdr: !self.hdr,
             encode_srgb: self.encode_srgb,
@@ -383,7 +415,7 @@ mod tests {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
         let format = wgpu::TextureFormat::Rgba16Float;
         let mut r = Resources::new(&device, &queue, format);
-        r.upload(&device, &queue, 1, img);
+        r.upload(&device, &queue, 1, img, 0);
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
@@ -394,7 +426,7 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let p = params(img, headroom, false, false, [0.0, 0.0, 1.0, 1.0]);
+        let p = params(img, headroom, false, false, [0.0, 0.0, 1.0, 1.0], 0);
         queue.write_buffer(&r.params, 0, bytemuck::cast_slice(&p));
         let row = 256u32; // bytes_per_row alignment
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -450,6 +482,7 @@ mod tests {
             height: h as u32,
             rgba: base.iter().flat_map(|p| [p[0], p[1], p[2], 1.0]).map(|v| half::f16::from_f32(v).to_bits()).collect(),
             gain: Some(GainTexture { width: w as u32, height: h as u32, channels: 1, data: codes.clone(), meta }),
+            animation: None,
             to_srgb,
             kind: HdrKind::GainMap { alternate: 4.0 },
             format: "jpg",
@@ -457,6 +490,8 @@ mod tests {
             source_height: h as u32,
             peak: 1.0,
             decode_ms: 0.0,
+            space: "Display P3",
+            file: Default::default(),
         };
         let headroom = 2.0; // weight 0.5
         let Some(gpu) = render(&img, headroom) else {

@@ -3,9 +3,12 @@
 mod app;
 mod decode;
 mod files;
+mod gallery;
 mod headroom;
 mod loader;
 mod present;
+mod settings;
+mod title;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,10 +40,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// `--check [--fit-only] <file|dir>…`: decode headlessly at screen size (and full size), report
+/// `--check [--fit-only] [--raw-hdr] <file|dir>…`: decode headlessly at screen size (and full size), report
 /// kind and timings.
 fn check(args: &[String]) -> ExitCode {
     let fit_only = args.iter().any(|a| a == "--fit-only");
+    let raw_hdr = args.iter().any(|a| a == "--raw-hdr").then(decode::RawLook::default);
     let mut paths: Vec<PathBuf> = Vec::new();
     for a in args.iter().filter(|a| !a.starts_with("--")) {
         let p = PathBuf::from(a);
@@ -53,7 +57,7 @@ fn check(args: &[String]) -> ExitCode {
     let mut failed = 0;
     for p in &paths {
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let fit = DecodeTarget { fit: Some((2880, 1800)), max_side: 16384 };
+        let fit = DecodeTarget { fit: Some((2880, 1800)), max_side: 16384, raw_hdr };
         let full = DecodeTarget { fit: None, ..fit };
         let full_res = if fit_only { decode::decode_file(p, &fit) } else { decode::decode_file(p, &full) };
         match (decode::decode_file(p, &fit), full_res) {

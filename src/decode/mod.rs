@@ -1,11 +1,15 @@
 //! Decode any supported file to scRGB half floats: linear sRGB primaries, 1.0 = SDR white,
 //! values above 1 kept (HDR), ready to upload as an `Rgba16Float` texture.
 
+mod anim;
 pub mod gainmap;
 pub mod hdr_tf;
 mod nclx;
 mod other;
 mod png_hdr;
+mod raw;
+
+pub use raw::RawLook;
 
 #[cfg(feature = "avif")]
 mod avif;
@@ -30,6 +34,8 @@ pub enum HdrKind {
     GainMap { alternate: f32 },
     /// Scene- or display-linear float data (EXR, Radiance, float TIFF/JXL).
     Linear,
+    /// A camera RAW's sensor data, developed scene-linear (see [`DecodeTarget::raw_hdr`]).
+    Raw,
 }
 
 impl HdrKind {
@@ -40,6 +46,7 @@ impl HdrKind {
             HdrKind::Hlg => "HDR (HLG)".into(),
             HdrKind::GainMap { alternate } => format!("HDR (gain map, up to {alternate:.1}×)"),
             HdrKind::Linear => "HDR (linear float)".into(),
+            HdrKind::Raw => "HDR (developed RAW)".into(),
         }
     }
 }
@@ -51,6 +58,9 @@ pub struct DecodeTarget {
     pub fit: Option<(u32, u32)>,
     /// The GPU's largest texture side: larger images are scaled down to it.
     pub max_side: u32,
+    /// Develop camera RAWs from their sensor data in HDR with this look, instead of showing the
+    /// camera's embedded (SDR) preview.
+    pub raw_hdr: Option<RawLook>,
 }
 
 /// A gain map ready for the GPU: 8-bit codes, oriented like the base image, with the metadata
@@ -72,6 +82,8 @@ pub struct HdrImage {
     /// base in its own primaries (the shader applies the gain, then [`HdrImage::to_srgb`]).
     pub rgba: Vec<u16>,
     pub gain: Option<GainTexture>,
+    /// The frames of an animated image (frame 0 is also `rgba`).
+    pub animation: Option<Animation>,
     /// Base primaries → sRGB, applied by the shader after the gain (identity otherwise).
     pub to_srgb: [[f32; 3]; 3],
     pub kind: HdrKind,
@@ -82,11 +94,85 @@ pub struct HdrImage {
     /// Brightest channel value (scRGB; the SDR base for a gain map image).
     pub peak: f32,
     pub decode_ms: f32,
+    /// The primaries the file was in ("sRGB", "Display P3", …; "" when not one of those).
+    pub space: &'static str,
+    pub file: FileMeta,
+}
+
+/// About the file rather than its pixels, for the title bar.
+#[derive(Clone, Debug, Default)]
+pub struct FileMeta {
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+    /// When the photo was taken (Exif `DateTimeOriginal`).
+    pub taken: Option<lightcraft_meta::DateTime>,
+    /// Exif / XMP star rating (0..=5; -1 = rejected).
+    pub rating: Option<i8>,
+}
+
+impl FileMeta {
+    fn read(path: &Path, bytes: &[u8]) -> FileMeta {
+        let fs = std::fs::metadata(path).ok();
+        let m = lightcraft_meta::extract(bytes);
+        FileMeta {
+            size: fs.as_ref().map_or(bytes.len() as u64, std::fs::Metadata::len),
+            modified: fs.and_then(|f| f.modified().ok()),
+            taken: m.capture_time,
+            rating: m.rating,
+        }
+    }
+}
+
+/// The name of the RGB space whose → sRGB matrix is `m` (identity: sRGB).
+fn space_name(m: &[[f32; 3]; 3]) -> &'static str {
+    use lightcraft_color::{ADOBE_RGB, DISPLAY_P3, PROPHOTO, REC2020, SRGB};
+    [SRGB, DISPLAY_P3, ADOBE_RGB, REC2020, PROPHOTO]
+        .into_iter()
+        .find(|s| {
+            let k = s.to_space(&SRGB).to_f32();
+            (0..3).all(|i| (0..3).all(|j| (k[i][j] - m[i][j]).abs() < 2e-3))
+        })
+        .map_or("", |s| if s.name.starts_with("Adobe") { "Adobe RGB" } else { s.name })
 }
 
 impl HdrImage {
     pub fn bytes(&self) -> usize {
-        self.rgba.len() * 2 + self.gain.as_ref().map_or(0, |g| g.data.len())
+        self.rgba.len() * 2 + self.gain.as_ref().map_or(0, |g| g.data.len()) + self.animation.as_ref().map_or(0, Animation::bytes)
+    }
+}
+
+/// An animation's frames, the image's size: opaque 8-bit sRGB RGBA (transparency already over
+/// the checkerboard), with how long each shows.
+pub struct Animation {
+    pub frames: Vec<Vec<u8>>,
+    /// Seconds per frame.
+    pub delays: Vec<f32>,
+}
+
+impl Animation {
+    fn bytes(&self) -> usize {
+        self.frames.iter().map(Vec::len).sum()
+    }
+
+    pub fn duration(&self) -> f32 {
+        self.delays.iter().sum()
+    }
+
+    /// The frame showing `t` seconds in (looping), and the seconds until the next one.
+    pub fn frame_at(&self, t: f64) -> (usize, f64) {
+        let total = f64::from(self.duration());
+        if self.frames.len() < 2 || total <= 0.0 {
+            return (0, f64::INFINITY);
+        }
+        let mut t = t.rem_euclid(total);
+        for (i, d) in self.delays.iter().enumerate() {
+            let d = f64::from(*d);
+            if t < d {
+                return (i, d - t);
+            }
+            t -= d;
+        }
+        (self.frames.len() - 1, f64::from(self.delays[self.frames.len() - 1]))
     }
 }
 
@@ -104,6 +190,8 @@ pub(crate) struct Linear {
     pub source: (u32, u32),
     /// The gain map of a gain map image (stored orientation).
     pub gain: Option<(GainImage, GainMapMeta)>,
+    /// An animated image's frames, already fitted (no orientation).
+    pub animation: Option<Animation>,
 }
 
 /// Read and decode `path`.
@@ -111,8 +199,10 @@ pub fn decode_file(path: &Path, target: &DecodeTarget) -> Result<HdrImage, Strin
     let t0 = Instant::now();
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let lin = decode_linear(&bytes, target)?;
+    let file = FileMeta::read(path, &bytes);
     drop(bytes); // (can be 100+ MB; not needed for the finish)
     let mut img = finish(lin, target);
+    img.file = file;
     img.decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
     Ok(img)
 }
@@ -135,7 +225,11 @@ fn decode_linear(bytes: &[u8], target: &DecodeTarget) -> Result<Linear, String> 
         Some(Format::Avif) => avif::decode(bytes, target),
         #[cfg(not(feature = "avif"))]
         Some(Format::Avif) => Err("AVIF support is not built in (build with --features avif)".into()),
-        Some(Format::RawTiffLike | Format::RawOther) => other::raw_preview(bytes, target),
+        Some(Format::RawTiffLike | Format::RawOther) => raw::decode(bytes, target),
+        Some(Format::Gif) => match anim::gif(bytes, target)? {
+            Some(l) => Ok(l),
+            None => from_codecs(bytes, target, HdrKind::Sdr),
+        },
         Some(_) => from_codecs(bytes, target, HdrKind::Sdr),
         None if other::is_exr(bytes) => other::exr(bytes, target),
         None if other::is_radiance(bytes) => other::radiance(bytes, target),
@@ -158,6 +252,7 @@ pub(crate) fn from_codecs(bytes: &[u8], target: &DecodeTarget, kind: HdrKind) ->
         format: d.format.extension(),
         source: (d.source_width, d.source_height),
         gain: None,
+        animation: None,
     })
 }
 
@@ -192,12 +287,13 @@ pub(crate) fn fit_to(img: Rgb32f, alpha: Option<Plane>, target: &DecodeTarget, o
 
 /// Shared finish: fit, orientation, primaries to sRGB, alpha over a checkerboard, half floats.
 fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
-    let Linear { image, alpha, to_srgb, orientation, kind, format, source, gain } = lin;
+    let Linear { image, alpha, to_srgb, orientation, kind, format, source, gain, animation } = lin;
     let (image, alpha) = fit_to(image, alpha, target, orientation);
     let o = Orientation::from_exif(orientation);
     let (image, alpha) = if orientation > 1 { (image.into_oriented(o), alpha.map(|a| a.into_oriented(o))) } else { (image, alpha) };
     let alpha = alpha.filter(|a| a.width == image.width && a.height == image.height);
     let (w, h) = (image.width, image.height);
+    let space = space_name(&to_srgb);
     let identity_m = lightcraft_color::Mat3::IDENTITY.to_f32();
     // a gain map applies in the base's own primaries: the shader converts after it
     let (to_srgb, shader_m) = if gain.is_some() { (identity_m, to_srgb) } else { (to_srgb, identity_m) };
@@ -236,6 +332,7 @@ fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
         height: h as u32,
         rgba,
         gain,
+        animation,
         to_srgb: shader_m,
         kind,
         format,
@@ -243,6 +340,8 @@ fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
         source_height: sh,
         peak,
         decode_ms: 0.0,
+        space,
+        file: FileMeta::default(),
     }
 }
 
@@ -262,7 +361,7 @@ fn gain_texture(g: &GainImage, meta: GainMapMeta, o: Orientation) -> GainTexture
 }
 
 /// The transparency checkerboard (dark, linear).
-fn checker(x: usize, y: usize) -> f32 {
+pub(crate) fn checker(x: usize, y: usize) -> f32 {
     if (x / 16 + y / 16).is_multiple_of(2) { 0.05 } else { 0.10 }
 }
 
@@ -272,10 +371,10 @@ mod tests {
 
     #[test]
     fn fit_box_follows_orientation_and_texture_limit() {
-        let t = DecodeTarget { fit: Some((2000, 1000)), max_side: 16384, };
+        let t = DecodeTarget { fit: Some((2000, 1000)), max_side: 16384, raw_hdr: None };
         assert_eq!(stored_box(&t, 1), (2000, 1000));
         assert_eq!(stored_box(&t, 6), (1000, 2000));
-        let t = DecodeTarget { fit: None, max_side: 8192, };
+        let t = DecodeTarget { fit: None, max_side: 8192, raw_hdr: None };
         assert_eq!(stored_box(&t, 1), (8192, 8192));
     }
 
@@ -292,8 +391,9 @@ mod tests {
             format: "png",
             source: (2, 1),
             gain: None,
+            animation: None,
         };
-        let img = finish(lin, &DecodeTarget { fit: None, max_side: 16384, });
+        let img = finish(lin, &DecodeTarget { fit: None, max_side: 16384, raw_hdr: None });
         assert_eq!((img.width, img.height), (1, 2));
         assert_eq!((img.source_width, img.source_height), (1, 2));
         assert_eq!(img.peak, 4.0);

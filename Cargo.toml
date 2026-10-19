@@ -18,10 +18,11 @@ lightcraft-color = { path = "../artcraft studio/lightcraft/crates/color" }
 lightcraft-geom = { path = "../artcraft studio/lightcraft/crates/geom" }
 lightcraft-raster = { path = "../artcraft studio/lightcraft/crates/raster", features = ["parallel"] }
 lightcraft-raw = { path = "../artcraft studio/lightcraft/crates/raw" }
+lightcraft-meta = { path = "../artcraft studio/lightcraft/crates/meta" }
 
 png = "0.18"
 exr = "1"
-image = { version = "0.25", default-features = false, features = ["hdr"] }
+image = { version = "0.25", default-features = false, features = ["hdr", "gif"] }
 half = "2"
 bytemuck = "1"
 rayon = "1"

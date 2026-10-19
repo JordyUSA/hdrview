@@ -27,6 +27,8 @@ struct Entry {
     id: u64,
     image: Arc<HdrImage>,
     last_used: u64,
+    /// Decoded for settings since changed: still shown until its new decode arrives.
+    stale: bool,
 }
 
 struct Done {
@@ -104,7 +106,7 @@ impl Loader {
                 Ok(image) => {
                     self.tick += 1;
                     self.next_id += 1;
-                    self.cache.insert(done.key, Entry { id: self.next_id, image: Arc::new(image), last_used: self.tick });
+                    self.cache.insert(done.key, Entry { id: self.next_id, image: Arc::new(image), last_used: self.tick, stale: false });
                     self.errors.remove(&done.key.index);
                 }
                 Err(e) => {
@@ -125,7 +127,7 @@ impl Loader {
         let mut sh = lock.lock().unwrap_or_else(PoisonError::into_inner);
         sh.queue.clear();
         for (key, path) in keys {
-            if self.cache.contains_key(key) || sh.running.contains(key) || self.errors.contains_key(&key.index) {
+            if self.cache.get(key).is_some_and(|e| !e.stale) || sh.running.contains(key) || self.errors.contains_key(&key.index) {
                 continue;
             }
             sh.queue.push_back(Job { key: *key, path: path.clone(), target: target(key.level), epoch });
@@ -145,6 +147,11 @@ impl Loader {
         })
     }
 
+    /// Whether `key`'s cached image is waiting to be replaced (see [`Loader::refresh`]).
+    pub fn is_stale(&self, key: Key) -> bool {
+        self.cache.get(&key).is_some_and(|e| e.stale)
+    }
+
     pub fn error(&self, index: usize) -> Option<&str> {
         self.errors.get(&index).map(String::as_str)
     }
@@ -156,6 +163,18 @@ impl Loader {
         let mut sh = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         sh.queue.clear();
         // (running decodes finish; their results carry the old epoch and are dropped)
+        sh.running.clear();
+    }
+
+    /// Decode images matching `pred` again, keeping the cached ones on screen meanwhile (a
+    /// setting they were decoded for changed); results in flight are dropped.
+    pub fn refresh(&mut self, pred: impl Fn(Key, &HdrImage) -> bool) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        for (k, e) in &mut self.cache {
+            e.stale |= pred(*k, &e.image);
+        }
+        let mut sh = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        sh.queue.clear();
         sh.running.clear();
     }
 

@@ -1,14 +1,19 @@
-//! The viewer window: menu bar, one image, zoom/pan, keyboard navigation, info overlay.
+//! The viewer window: menu bar, toolbar, one image, zoom/pan/rotate, the gallery, keyboard
+//! navigation, info overlay, and the image's info in the title (as ImageGlass shows them).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::{Align2, Color32, Key as K, Pos2, Rect, Sense, Vec2};
 
-use crate::decode::{DecodeTarget, gainmap};
+use crate::decode::{DecodeTarget, HdrImage, RawLook, gainmap};
 use crate::files;
+use crate::gallery::Gallery;
 use crate::headroom;
 use crate::loader::{Key, Level, Loader};
 use crate::present::{Draw, Presenter};
+use crate::settings::Settings;
+use crate::title::{self, Tag};
 
 /// Decoded images kept in memory.
 const CACHE_BUDGET: usize = 256 << 20;
@@ -33,13 +38,20 @@ enum Action {
     Actual,
     ZoomIn,
     ZoomOut,
+    RotateLeft,
+    RotateRight,
     Fullscreen,
     Slideshow,
     Info,
     MenuBar,
+    Toolbar,
+    Gallery,
     HeadroomUp,
     HeadroomDown,
     HeadroomAuto,
+    RawHdr,
+    CapHighlights,
+    PlayPause,
     Shortcuts,
 }
 
@@ -57,13 +69,20 @@ impl Action {
             Action::Actual => "Actual Size (100 %)",
             Action::ZoomIn => "Zoom In",
             Action::ZoomOut => "Zoom Out",
+            Action::RotateLeft => "Rotate Left",
+            Action::RotateRight => "Rotate Right",
             Action::Fullscreen => "Full Screen",
             Action::Slideshow => "Slideshow",
             Action::Info => "Image Info",
             Action::MenuBar => "Menu Bar",
+            Action::Toolbar => "Toolbar",
+            Action::Gallery => "Gallery",
             Action::HeadroomUp => "Brighter Highlights",
             Action::HeadroomDown => "Dimmer Highlights",
             Action::HeadroomAuto => "Automatic (from display)",
+            Action::RawHdr => "Develop RAWs in HDR",
+            Action::CapHighlights => "Cap HDR Highlights",
+            Action::PlayPause => "Play / Pause Animation",
             Action::Shortcuts => "Keyboard Shortcuts",
         }
     }
@@ -81,13 +100,20 @@ impl Action {
             Action::Actual => "1",
             Action::ZoomIn => "+",
             Action::ZoomOut => "−",
+            Action::RotateLeft => "Ctrl+.",
+            Action::RotateRight => "Ctrl+/",
             Action::Fullscreen => "F",
             Action::Slideshow => "S",
             Action::Info => "I",
             Action::MenuBar => "M",
+            Action::Toolbar => "T",
+            Action::Gallery => "G",
             Action::HeadroomUp => "H",
             Action::HeadroomDown => "Shift+H",
             Action::HeadroomAuto => "A",
+            Action::RawHdr => "R",
+            Action::CapHighlights => "C",
+            Action::PlayPause => "P",
             Action::Shortcuts => "F1",
         }
     }
@@ -108,13 +134,20 @@ impl Action {
             (Action::Actual, p(K::Num1)),
             (Action::ZoomIn, p(K::Plus) || p(K::Equals)),
             (Action::ZoomOut, p(K::Minus)),
+            (Action::RotateLeft, p(K::Period) && cmd),
+            (Action::RotateRight, p(K::Slash) && cmd),
             (Action::Fullscreen, p(K::F) || p(K::F11)),
             (Action::Slideshow, p(K::S)),
             (Action::Info, p(K::I)),
             (Action::MenuBar, p(K::M)),
+            (Action::Toolbar, p(K::T)),
+            (Action::Gallery, p(K::G)),
             (Action::HeadroomUp, p(K::H) && !shift),
             (Action::HeadroomDown, p(K::H) && shift),
             (Action::HeadroomAuto, p(K::A)),
+            (Action::RawHdr, p(K::R)),
+            (Action::CapHighlights, p(K::C) && !cmd),
+            (Action::PlayPause, p(K::P)),
             (Action::Shortcuts, p(K::F1)),
         ]
         .into_iter()
@@ -136,9 +169,27 @@ pub struct App {
     manual_headroom: Option<f32>,
     /// The display's headroom as the compositor reports it.
     probe: headroom::Probe,
+    /// Develop camera RAWs from their sensor data in HDR (else: their embedded SDR preview).
+    raw_hdr: bool,
+    /// How developed RAWs look.
+    raw_look: RawLook,
     show_info: bool,
     show_menu: bool,
+    show_toolbar: bool,
+    show_gallery: bool,
+    thumb_size: f32,
+    thumb_names: bool,
+    title_tags: Vec<Tag>,
+    gallery: Gallery,
+    /// Quarter turns clockwise the current image is shown rotated by (the file is untouched).
+    rotation: u8,
+    /// What the view last showed: the image, its frame, the zoom (for the title).
+    shown: Option<(Arc<HdrImage>, usize, f32)>,
     show_shortcuts: bool,
+    /// Animation clock: the file index it runs for and when it started (shifted by pauses).
+    anim_start: (usize, f64),
+    /// When the animation was paused (`None`: playing).
+    anim_paused: Option<f64>,
     /// Slideshow: seconds per image, and when the current one appeared (`None` = off).
     slideshow: Option<(f64, f64)>,
     /// Actions picked in the menu this frame (run after the menu closes).
@@ -148,13 +199,17 @@ pub struct App {
     /// Geometry of the last frame (keyboard zoom needs it).
     last: Option<Geometry>,
     title: String,
+    /// The settings as last saved: they are saved again when they change.
+    saved: Settings,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let presenter = Presenter::new(cc.wgpu_render_state.as_ref());
-        let manual_headroom = std::env::var("HDRVIEW_HEADROOM").ok().and_then(|v| v.parse().ok()).filter(|h: &f32| *h >= 1.0);
+        let saved = Settings::load();
+        // the environment overrides the saved settings for this run
+        let manual_headroom = std::env::var("HDRVIEW_HEADROOM").ok().and_then(|v| v.parse().ok()).filter(|h: &f32| *h >= 1.0).or(saved.manual_headroom);
         let ctx = cc.egui_ctx.clone();
         let probe = headroom::spawn(move || ctx.request_repaint());
         let mut app = App {
@@ -166,14 +221,27 @@ impl App {
             center: Vec2::splat(0.5),
             manual_headroom,
             probe,
-            show_info: false,
-            show_menu: true,
+            raw_hdr: std::env::var("HDRVIEW_RAW_HDR").map_or(saved.raw_hdr, |v| v == "1"),
+            raw_look: saved.raw_look,
+            show_info: saved.show_info,
+            show_menu: saved.show_menu,
+            show_toolbar: saved.show_toolbar,
+            show_gallery: saved.show_gallery,
+            thumb_size: saved.thumb_size,
+            thumb_names: saved.thumb_names,
+            title_tags: saved.title_tags.clone(),
+            gallery: Gallery::new(&cc.egui_ctx),
+            rotation: 0,
+            shown: None,
             show_shortcuts: false,
+            anim_start: (usize::MAX, 0.0),
+            anim_paused: None,
             slideshow: std::env::var("HDRVIEW_SLIDESHOW").ok().and_then(|v| v.parse::<f64>().ok()).filter(|s| *s > 0.0).map(|s| (s, 0.0)),
             queued: Vec::new(),
             fit_box: None,
             last: None,
             title: String::new(),
+            saved,
         };
         if let Some(p) = start {
             app.open(&p);
@@ -186,7 +254,32 @@ impl App {
         self.files = files;
         self.index = index;
         self.loader.clear();
+        self.gallery.clear();
         self.reset_view();
+        self.rotation = 0;
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            manual_headroom: self.manual_headroom,
+            raw_hdr: self.raw_hdr,
+            raw_look: self.raw_look,
+            show_info: self.show_info,
+            show_menu: self.show_menu,
+            show_toolbar: self.show_toolbar,
+            show_gallery: self.show_gallery,
+            thumb_size: self.thumb_size,
+            thumb_names: self.thumb_names,
+            title_tags: self.title_tags.clone(),
+        }
+    }
+
+    fn save_settings_if_changed(&mut self) {
+        let now = self.settings();
+        if now != self.saved {
+            now.save();
+            self.saved = now;
+        }
     }
 
     fn reset_view(&mut self) {
@@ -201,12 +294,14 @@ impl App {
         }
         self.index = (self.index as isize + delta).rem_euclid(n as isize) as usize;
         self.reset_view();
+        self.rotation = 0;
     }
 
     fn go_to(&mut self, index: usize) {
         if index < self.files.len() {
             self.index = index;
             self.reset_view();
+            self.rotation = 0;
         }
     }
 
@@ -228,6 +323,7 @@ impl App {
                 Level::Full => None,
             },
             max_side: self.presenter.as_ref().map_or(8192, |p| p.max_side),
+            raw_hdr: self.raw_hdr.then_some(self.raw_look),
         }
     }
 
@@ -249,6 +345,11 @@ impl App {
         keys.dedup_by_key(|(k, _)| *k);
         let targets = (self.target(Level::Fit), self.target(Level::Full));
         self.loader.want(&keys, |l| if l == Level::Fit { targets.0 } else { targets.1 });
+    }
+
+    /// Decode the RAWs again (the RAW mode or look changed).
+    fn redecode_raws(&mut self) {
+        self.loader.refresh(|_, img| img.format == "raw");
     }
 
     fn set_manual_headroom(&mut self, h: Option<f32>) {
@@ -282,6 +383,15 @@ impl App {
             Action::Actual => self.scale = Some(1.0),
             Action::ZoomIn => self.zoom_by(1.25, None),
             Action::ZoomOut => self.zoom_by(0.8, None),
+            // the point at the view's centre stays there
+            Action::RotateLeft => {
+                self.rotation = (self.rotation + 3) % 4;
+                self.center = Vec2::new(self.center.y, 1.0 - self.center.x);
+            }
+            Action::RotateRight => {
+                self.rotation = (self.rotation + 1) % 4;
+                self.center = Vec2::new(1.0 - self.center.y, self.center.x);
+            }
             Action::Fullscreen => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen)),
             Action::Slideshow => {
                 let now = ctx.input(|i| i.time);
@@ -292,9 +402,29 @@ impl App {
             }
             Action::Info => self.show_info = !self.show_info,
             Action::MenuBar => self.show_menu = !self.show_menu,
+            Action::Toolbar => self.show_toolbar = !self.show_toolbar,
+            Action::Gallery => self.show_gallery = !self.show_gallery,
             Action::HeadroomUp => self.set_manual_headroom(Some(self.headroom() * 1.25)),
             Action::HeadroomDown => self.set_manual_headroom(Some(self.headroom() / 1.25)),
             Action::HeadroomAuto => self.set_manual_headroom(None),
+            Action::PlayPause => {
+                let now = ctx.input(|i| i.time);
+                match self.anim_paused.take() {
+                    Some(at) => self.anim_start.1 += now - at,
+                    None => self.anim_paused = Some(now),
+                }
+            }
+            Action::RawHdr => {
+                self.raw_hdr = !self.raw_hdr;
+                self.redecode_raws();
+            }
+            Action::CapHighlights => {
+                self.raw_look.cap_highlights = !self.raw_look.cap_highlights;
+                // it only changes the ImageGlass look
+                if self.raw_hdr && self.raw_look.match_imageglass {
+                    self.redecode_raws();
+                }
+            }
             Action::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
         }
     }
@@ -352,18 +482,30 @@ impl eframe::App for App {
         self.loader.poll();
         self.update_fit_box(&ctx);
         self.handle_keys(&ctx);
-        self.update_title(&ctx);
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if self.show_menu && !fullscreen {
             egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         }
+        if self.show_toolbar && !fullscreen {
+            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        }
+        if self.show_gallery && !fullscreen && !self.files.is_empty() {
+            let height = Gallery::height(self.thumb_size, self.thumb_names);
+            egui::Panel::bottom("gallery").exact_size(height).resizable(false).show(ui, |ui| {
+                if let Some(i) = self.gallery.ui(ui, &self.files, self.index, self.thumb_size, self.thumb_names) {
+                    self.go_to(i);
+                }
+            });
+        }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| self.view(ui));
+        self.update_title(&ctx);
         self.shortcuts_window(&ctx);
         for a in std::mem::take(&mut self.queued) {
             self.run(&ctx, a);
         }
         self.advance_slideshow(&ctx);
+        self.save_settings_if_changed();
     }
 }
 
@@ -421,11 +563,33 @@ impl App {
                 self.item(ui, Action::Actual, has);
                 self.item(ui, Action::ZoomIn, has);
                 self.item(ui, Action::ZoomOut, has);
+                self.item(ui, Action::RotateLeft, has);
+                self.item(ui, Action::RotateRight, has);
                 ui.separator();
                 self.item(ui, Action::Fullscreen, true);
                 self.check_item(ui, Action::Slideshow, self.slideshow.is_some());
                 self.check_item(ui, Action::Info, self.show_info);
                 self.check_item(ui, Action::MenuBar, self.show_menu);
+                self.check_item(ui, Action::Toolbar, self.show_toolbar);
+                self.check_item(ui, Action::Gallery, self.show_gallery);
+                ui.menu_button("Gallery Options", |ui| {
+                    ui.add(egui::Slider::new(&mut self.thumb_size, 32.0..=256.0).text("Thumbnail size").suffix(" pt").max_decimals(0));
+                    ui.checkbox(&mut self.thumb_names, "File names");
+                });
+                ui.menu_button("Title Bar Info", |ui| {
+                    for tag in Tag::ALL {
+                        let mut on = self.title_tags.contains(&tag);
+                        if ui.checkbox(&mut on, tag.label()).changed() {
+                            Tag::toggle(&mut self.title_tags, tag);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("ImageGlass's defaults").clicked() {
+                        self.title_tags = Tag::DEFAULT.to_vec();
+                    }
+                });
+                ui.separator();
+                self.check_item(ui, Action::PlayPause, self.anim_paused.is_none());
             });
             ui.menu_button("Go", |ui| {
                 self.item(ui, Action::Prev, has);
@@ -449,6 +613,37 @@ impl App {
                     ui.label(egui::RichText::new(format!("{}  {}/{}", self.file_name(), self.index + 1, self.files.len())).color(Color32::GRAY));
                 }
             });
+        });
+    }
+
+    /// ImageGlass's toolbar: icon buttons for the common actions (the hover text names each).
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let has = !self.files.is_empty();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let mut button = |ui: &mut egui::Ui, icon: &str, a: Action, enabled: bool, on: bool| {
+                let b = egui::Button::new(egui::RichText::new(icon).size(18.0)).selected(on).min_size(Vec2::splat(30.0)).frame_when_inactive(on);
+                let tip = if a.shortcut().is_empty() { a.label().to_string() } else { format!("{}  ({})", a.label(), a.shortcut()) };
+                if ui.add_enabled(enabled, b).on_hover_text(tip).clicked() {
+                    self.queued.push(a);
+                }
+            };
+            button(ui, "🗁", Action::Open, true, false);
+            ui.separator();
+            button(ui, "⏴", Action::Prev, has, false);
+            button(ui, "⏵", Action::Next, has, false);
+            ui.separator();
+            button(ui, "⟲", Action::RotateLeft, has, false);
+            button(ui, "⟳", Action::RotateRight, has, false);
+            ui.separator();
+            button(ui, "➖", Action::ZoomOut, has, false);
+            button(ui, "➕", Action::ZoomIn, has, false);
+            button(ui, "⊞", Action::Fit, has, self.scale.is_none());
+            button(ui, "1:1", Action::Actual, has, self.scale == Some(1.0));
+            ui.separator();
+            button(ui, "🎞", Action::Gallery, true, self.show_gallery);
+            button(ui, "▶", Action::Slideshow, has, self.slideshow.is_some());
+            button(ui, "⛶", Action::Fullscreen, true, false);
         });
     }
 
@@ -479,6 +674,57 @@ impl App {
         self.item(ui, Action::HeadroomUp, hdr);
         self.item(ui, Action::HeadroomDown, hdr);
         self.item(ui, Action::HeadroomAuto, hdr && !auto);
+        ui.separator();
+        self.check_item(ui, Action::RawHdr, self.raw_hdr);
+        ui.label(egui::RichText::new("RAWs: sensor data in HDR, or the camera's SDR preview").small().weak());
+        ui.add_enabled_ui(self.raw_hdr, |ui| self.raw_look_ui(ui));
+    }
+
+    /// The look of developed RAWs: presets, sliders (applied when let go), switches.
+    fn raw_look_ui(&mut self, ui: &mut egui::Ui) {
+        let mut look = self.raw_look;
+        let mut commit = false;
+        ui.horizontal(|ui| {
+            ui.label("Look:");
+            for (name, preset) in [("Accurate", RawLook::ACCURATE), ("Camera-like", RawLook::CAMERA), ("ImageGlass", RawLook::IMAGEGLASS)] {
+                let on = if preset.match_imageglass { look.match_imageglass } else { RawLook { cap_highlights: false, ..look } == preset };
+                if ui.selectable_label(on, name).clicked() {
+                    look = RawLook { cap_highlights: look.cap_highlights, ..preset };
+                    commit = true;
+                }
+            }
+        });
+        if look.match_imageglass {
+            ui.label(
+                egui::RichText::new("ImageGlass's colours and brightness (LibRaw defaults), locked;\nwhat it clips to white stays brighter, as in the scene").small().weak(),
+            );
+            commit |= ui
+                .checkbox(&mut look.cap_highlights, format!("Cap HDR highlights  ({})", Action::CapHighlights.shortcut()))
+                .on_hover_text("Hold large bright areas (a wide sky, a blown area) near SDR white\n(else every photo's highlights are lifted fully)")
+                .changed();
+            self.raw_look = look;
+            if commit {
+                self.redecode_raws();
+            }
+            return;
+        }
+        // a slider re-decodes when let go (or on a click / keyboard step), not on every drag frame
+        let mut slider = |ui: &mut egui::Ui, v: &mut f32, range: std::ops::RangeInclusive<f32>, text: &str, suffix: &str| {
+            let r = ui.add(egui::Slider::new(v, range).text(text).suffix(suffix).max_decimals(2));
+            commit |= r.drag_stopped() || (r.changed() && !r.dragged());
+        };
+        slider(ui, &mut look.exposure, -2.0..=3.0, "Exposure", " EV");
+        slider(ui, &mut look.contrast, 0.0..=1.0, "Contrast", "");
+        slider(ui, &mut look.saturation, 0.5..=2.0, "Saturation", "×");
+        commit |= ui.checkbox(&mut look.profile, "DNG profile look").on_hover_text("The DNG's own hue/saturation and look tables").changed();
+        commit |= ui
+            .checkbox(&mut look.rebuild_highlights, "Rebuild clipped highlights")
+            .on_hover_text("Off: clip them neutral (faster, flatter skies)")
+            .changed();
+        self.raw_look = look;
+        if commit {
+            self.redecode_raws();
+        }
     }
 
     fn shortcuts_window(&mut self, ctx: &egui::Context) {
@@ -494,8 +740,12 @@ impl App {
                     ("Full screen", "F  F11  (Esc leaves)"),
                     ("Slideshow", "S"),
                     ("Image info", "I"),
-                    ("Menu bar", "M"),
+                    ("Menu bar / toolbar / gallery", "M  T  G"),
+                    ("Rotate left / right", "Ctrl+.  Ctrl+/"),
                     ("Highlight headroom", "H  Shift+H  (A = automatic)"),
+                    ("Develop RAWs in HDR", "R"),
+                    ("Cap HDR highlights (ImageGlass look)", "C"),
+                    ("Play / pause animation", "P"),
                     ("Open file / folder", "Ctrl+O  Ctrl+Shift+O"),
                     ("Quit", "Q  Esc"),
                 ];
@@ -510,7 +760,8 @@ impl App {
     }
 
     /// The screen-size decode box: the monitor, in physical pixels (the window until the
-    /// monitor is known; Wayland reports it a few frames in). Growing it re-decodes those.
+    /// monitor is known; Wayland reports it a few frames in). Growing it re-decodes those (the
+    /// smaller ones stay shown meanwhile).
     fn update_fit_box(&mut self, ctx: &egui::Context) {
         let ppp = ctx.pixels_per_point();
         let (monitor, window) = ctx.input(|i| (i.viewport().monitor_size, i.viewport_rect().size()));
@@ -521,7 +772,7 @@ impl App {
             Some(_) => {
                 log::debug!("screen-size decodes now {w}x{h}");
                 self.fit_box = Some((w, h));
-                self.loader.invalidate(|k, _| k.level == Level::Fit);
+                self.loader.refresh(|k, _| k.level == Level::Fit);
             }
             // wait briefly for the monitor rather than decode everything twice
             None if monitor.is_none() && ctx.input(|i| i.time) < 0.3 => ctx.request_repaint_after(std::time::Duration::from_millis(20)),
@@ -529,15 +780,23 @@ impl App {
         }
     }
 
+    /// The image's info in the window title, ImageGlass's way ([`title`]).
     fn update_title(&mut self, ctx: &egui::Context) {
         let title = match self.files.get(self.index) {
-            Some(p) => format!(
-                "{} ({}/{}) — hdrview",
-                p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
-                self.index + 1,
-                self.files.len()
-            ),
-            None => "hdrview".into(),
+            Some(path) => {
+                let shown = self.shown.as_ref();
+                let status = title::Status {
+                    path,
+                    index: self.index,
+                    count: self.files.len(),
+                    image: shown.map(|(img, _, _)| &**img),
+                    frame: shown.map_or(0, |s| s.1),
+                    zoom: shown.map(|s| s.2),
+                    changed: self.rotation != 0,
+                };
+                title::text(&self.title_tags, &status)
+            }
+            None => title::APP_NAME.into(),
         };
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -550,6 +809,7 @@ impl App {
         let resp = ui.allocate_rect(view, Sense::click_and_drag());
         let ppp = ui.ctx().pixels_per_point();
 
+        self.shown = None;
         if self.files.is_empty() {
             self.request(false);
             ui.painter().text(view.center(), Align2::CENTER_CENTER, "Open an image with Ctrl+O", egui::FontId::proportional(18.0), Color32::GRAY);
@@ -559,7 +819,8 @@ impl App {
         let fit_key = Key { index: self.index, level: Level::Fit };
         let full_key = Key { index: self.index, level: Level::Full };
         let fit = self.loader.get(fit_key);
-        let full = self.loader.get(full_key);
+        // an outdated full-resolution picture gives way to an up-to-date screen-size one
+        let full = self.loader.get(full_key).filter(|_| !(self.loader.is_stale(full_key) && fit.is_some() && !self.loader.is_stale(fit_key)));
         let Some((_, any)) = full.clone().or_else(|| fit.clone()) else {
             self.request(false);
             let msg = match self.loader.error(self.index) {
@@ -571,8 +832,9 @@ impl App {
             return;
         };
 
-        // geometry: physical pixels per source pixel
-        let src = Vec2::new(any.source_width as f32, any.source_height as f32);
+        // geometry: physical pixels per source pixel, in the image as rotated
+        let src0 = Vec2::new(any.source_width as f32, any.source_height as f32);
+        let src = if self.rotation % 2 == 1 { Vec2::new(src0.y, src0.x) } else { src0 };
         let avail = view.size() * ppp;
         let fit_scale = (avail.x / src.x).min(avail.y / src.y).min(1.0);
         self.last = Some(Geometry { view, src, ppp, fit_scale });
@@ -611,7 +873,7 @@ impl App {
         let visible = rect.intersect(view);
 
         // full resolution once the screen shows more pixels than the screen-size decode has
-        let need_full = fit.as_ref().is_some_and(|(_, f)| (src.x * s) > f.width as f32 * 1.01);
+        let need_full = fit.as_ref().is_some_and(|(_, f)| (src0.x * s) > f.width as f32 * 1.01);
         self.request(need_full);
 
         let (id, img) = match (&full, &fit) {
@@ -619,6 +881,8 @@ impl App {
             (None, Some(f)) => f.clone(),
             (None, None) => return,
         };
+        let frame = self.animation_frame(ui.ctx(), &img);
+        self.shown = Some((img.clone(), frame, s));
         if visible.width() > 0.0 && visible.height() > 0.0 {
             let uv = [
                 (visible.min.x - rect.min.x) / size.x,
@@ -626,23 +890,39 @@ impl App {
                 (visible.max.x - rect.min.x) / size.x,
                 (visible.max.y - rect.min.y) / size.y,
             ];
-            let texel_per_px = img.width as f32 / (size.x * ppp);
+            let texel_per_px = img.width as f32 / (src0.x * s);
             if let Some(p) = &self.presenter {
-                let draw = Draw { key: id, image: &img, uv, headroom: self.effective_headroom(), nearest: texel_per_px < 0.5 };
+                let draw = Draw { key: id, image: &img, frame, uv, rotation: self.rotation, headroom: self.effective_headroom(), nearest: texel_per_px < 0.5 };
                 p.paint(ui.painter(), visible, draw);
             }
         }
 
         if self.show_info {
-            self.info_overlay(ui, view, &img, s, need_full && full.is_none());
+            self.info_overlay(ui, view, &img, frame, s, need_full && full.is_none());
         }
+    }
+
+    /// The frame of `img` to show now (0 for a still), and a repaint for the next one.
+    fn animation_frame(&mut self, ctx: &egui::Context, img: &crate::decode::HdrImage) -> usize {
+        let Some(a) = &img.animation else { return 0 };
+        let now = ctx.input(|i| i.time);
+        if self.anim_start.0 != self.index {
+            // a new image starts from its first frame (paused if the last one was)
+            self.anim_start = (self.index, now);
+            self.anim_paused = self.anim_paused.map(|_| now);
+        }
+        let (frame, wait) = a.frame_at(self.anim_paused.unwrap_or(now) - self.anim_start.1);
+        if self.anim_paused.is_none() && wait.is_finite() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.005)));
+        }
+        frame
     }
 
     fn file_name(&self) -> String {
         self.files.get(self.index).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
-    fn info_overlay(&self, ui: &egui::Ui, view: Rect, img: &crate::decode::HdrImage, scale: f32, loading_full: bool) {
+    fn info_overlay(&self, ui: &egui::Ui, view: Rect, img: &crate::decode::HdrImage, frame: usize, scale: f32, loading_full: bool) {
         let hdr = self.presenter.as_ref().is_some_and(|p| p.hdr);
         let lines = [
             format!("{}  ({}/{})", self.file_name(), self.index + 1, self.files.len()),
@@ -655,7 +935,18 @@ impl App {
                 img.gain.as_ref().map_or(String::new(), |g| format!(", shown at {:.0} %", 100.0 * gainmap::weight(&g.meta, self.effective_headroom())))
             ),
             format!("peak {:.2}× SDR white   decoded {}×{} in {:.0} ms", img.peak, img.width, img.height, img.decode_ms),
-            format!("zoom {:.0} %{}", scale * 100.0, if loading_full { "  (loading full resolution…)" } else { "" }),
+            format!(
+                "zoom {:.0} %{}{}",
+                scale * 100.0,
+                if loading_full { "  (loading full resolution…)" } else { "" },
+                img.animation.as_ref().map_or(String::new(), |a| format!(
+                    "   frame {}/{} ({:.1} s){}",
+                    frame + 1,
+                    a.frames.len(),
+                    a.duration(),
+                    if self.anim_paused.is_some() { ", paused" } else { "" }
+                ))
+            ),
             format!(
                 "display: {}   headroom {:.2}× ({})",
                 if hdr { "HDR" } else { "SDR" },

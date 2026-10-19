@@ -142,6 +142,7 @@ pub(crate) fn decode(bytes: &[u8], target: &DecodeTarget) -> Result<Option<Linea
         format: "png",
         source: (w as u32, h as u32),
         gain: None,
+        animation: None,
     }))
 }
 
@@ -274,7 +275,7 @@ mod against_codecs {
     fn matches_lightcraft() {
         let Ok(path) = std::env::var("HDRVIEW_PNG") else { return };
         let bytes = std::fs::read(&path).unwrap();
-        let t = DecodeTarget { fit: Some((1000, 1000)), max_side: 16384 };
+        let t = DecodeTarget { fit: Some((1000, 1000)), max_side: 16384, raw_hdr: None };
         let ours = decode(&bytes, &DecodeTarget { fit: None, ..t }).unwrap().expect("not a streamed PNG");
         let theirs = lightcraft_codecs::decode(&bytes, Default::default()).unwrap();
         let m = theirs.space.to_space(&lightcraft_color::SRGB).to_f32();
