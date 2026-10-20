@@ -12,13 +12,13 @@ egui = "0.36"
 egui-wgpu = { version = "0.36", default-features = false }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "dx12", "wgsl"] }
 
-lightcraft-codecs = { path = "../artcraft studio/lightcraft/crates/codecs", default-features = false, features = ["parallel", "jxl", "heif"] }
-lightcraft-heif = { path = "../artcraft studio/lightcraft/crates/heif" }
-lightcraft-color = { path = "../artcraft studio/lightcraft/crates/color" }
-lightcraft-geom = { path = "../artcraft studio/lightcraft/crates/geom" }
-lightcraft-raster = { path = "../artcraft studio/lightcraft/crates/raster", features = ["parallel"] }
-lightcraft-raw = { path = "../artcraft studio/lightcraft/crates/raw" }
-lightcraft-meta = { path = "../artcraft studio/lightcraft/crates/meta" }
+lightcraft-codecs = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975", default-features = false, features = ["parallel", "jxl", "heif"] }
+lightcraft-heif = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975" }
+lightcraft-color = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975" }
+lightcraft-geom = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975" }
+lightcraft-raster = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975", features = ["parallel"] }
+lightcraft-raw = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975" }
+lightcraft-meta = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975" }
 
 png = "0.18"
 exr = "1"

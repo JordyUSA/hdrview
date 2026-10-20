@@ -1735,6 +1735,7 @@ dependencies = [
 [[package]]
 name = "lightcraft-codecs"
 version = "0.9.1"
+source = "git+https://github.com/JordyUSA/lightcraft?rev=65a8bd901c4c677cff852c5236e119249ee6a975#65a8bd901c4c677cff852c5236e119249ee6a975"
 dependencies = [
  "bytemuck",
  "image",
@@ -1760,6 +1761,7 @@ dependencies = [
 [[package]]
 name = "lightcraft-color"
 version = "0.9.1"
+source = "git+https://github.com/JordyUSA/lightcraft?rev=65a8bd901c4c677cff852c5236e119249ee6a975#65a8bd901c4c677cff852c5236e119249ee6a975"
 dependencies = [
  "lightcraft-geom",
  "serde",
@@ -1768,6 +1770,7 @@ dependencies = [
 [[package]]
 name = "lightcraft-geom"
 version = "0.9.1"
+source = "git+https://github.com/JordyUSA/lightcraft?rev=65a8bd901c4c677cff852c5236e119249ee6a975#65a8bd901c4c677cff852c5236e119249ee6a975"
 dependencies = [
  "serde",
 ]
@@ -1775,6 +1778,7 @@ dependencies = [
 [[package]]
 name = "lightcraft-heif"
 version = "0.9.1"
+source = "git+https://github.com/JordyUSA/lightcraft?rev=65a8bd901c4c677cff852c5236e119249ee6a975#65a8bd901c4c677cff852c5236e119249ee6a975"
 dependencies = [
  "heic-rs",
  "rayon",
@@ -1783,6 +1787,7 @@ dependencies = [
 [[package]]
 name = "lightcraft-meta"
 version = "0.9.1"
+source = "git+https://github.com/JordyUSA/lightcraft?rev=65a8bd901c4c677cff852c5236e119249ee6a975#65a8bd901c4c677cff852c5236e119249ee6a975"
 dependencies = [
  "lightcraft-geom",
  "lightcraft-tiff",
@@ -1793,6 +1798,7 @@ dependencies = [
 [[package]]
 name = "lightcraft-raster"
 version = "0.9.1"
+source = "git+https://github.com/JordyUSA/lightcraft?rev=65a8bd901c4c677cff852c5236e119249ee6a975#65a8bd901c4c677cff852c5236e119249ee6a975"
 dependencies = [
  "lightcraft-color",
  "lightcraft-geom",
@@ -1803,6 +1809,7 @@ dependencies = [
 [[package]]
 name = "lightcraft-raw"
 version = "0.9.1"
+source = "git+https://github.com/JordyUSA/lightcraft?rev=65a8bd901c4c677cff852c5236e119249ee6a975#65a8bd901c4c677cff852c5236e119249ee6a975"
 dependencies = [
  "jpeg-encoder",
  "jxl-oxide",
@@ -1822,6 +1829,7 @@ dependencies = [
 [[package]]
 name = "lightcraft-tiff"
 version = "0.9.1"
+source = "git+https://github.com/JordyUSA/lightcraft?rev=65a8bd901c4c677cff852c5236e119249ee6a975#65a8bd901c4c677cff852c5236e119249ee6a975"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
