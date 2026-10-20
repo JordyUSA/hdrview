@@ -11,6 +11,7 @@ use crate::files;
 use crate::gallery::Gallery;
 use crate::headroom;
 use crate::loader::{Key, Level, Loader};
+use crate::perf::Perf;
 use crate::present::{Draw, Presenter};
 use crate::settings::Settings;
 use crate::title::{self, Tag};
@@ -52,6 +53,7 @@ enum Action {
     RawHdr,
     CapHighlights,
     PlayPause,
+    Performance,
     Shortcuts,
 }
 
@@ -83,6 +85,7 @@ impl Action {
             Action::RawHdr => "Develop RAWs in HDR",
             Action::CapHighlights => "Cap HDR Highlights",
             Action::PlayPause => "Play / Pause Animation",
+            Action::Performance => "Performance Metrics",
             Action::Shortcuts => "Keyboard Shortcuts",
         }
     }
@@ -114,6 +117,7 @@ impl Action {
             Action::RawHdr => "R",
             Action::CapHighlights => "C",
             Action::PlayPause => "P",
+            Action::Performance => "F8",
             Action::Shortcuts => "F1",
         }
     }
@@ -148,6 +152,7 @@ impl Action {
             (Action::RawHdr, p(K::R)),
             (Action::CapHighlights, p(K::C) && !cmd),
             (Action::PlayPause, p(K::P)),
+            (Action::Performance, p(K::F8)),
             (Action::Shortcuts, p(K::F1)),
         ]
         .into_iter()
@@ -188,6 +193,11 @@ pub struct App {
     /// What the view last showed: the image, its frame, the zoom (for the title).
     shown: Option<(Arc<HdrImage>, usize, f32)>,
     show_shortcuts: bool,
+    /// Load times and memory, for comparing with ImageGlass.
+    perf: Perf,
+    show_perf: bool,
+    /// What the view showed of the current image this frame: (complete, failed); `None` = nothing yet.
+    view_status: Option<(bool, bool)>,
     /// Animation clock: the file index it runs for and when it started (shifted by pauses).
     anim_start: (usize, f64),
     /// When the animation was paused (`None`: playing).
@@ -237,6 +247,9 @@ impl App {
             rotation: 0,
             shown: None,
             show_shortcuts: false,
+            perf: Perf::new(),
+            show_perf: std::env::var("HDRVIEW_PERF").is_ok_and(|v| v == "1"),
+            view_status: None,
             anim_start: (usize::MAX, 0.0),
             anim_paused: None,
             slideshow: std::env::var("HDRVIEW_SLIDESHOW").ok().and_then(|v| v.parse::<f64>().ok()).filter(|s| *s > 0.0).map(|s| (s, 0.0)),
@@ -337,7 +350,8 @@ impl App {
         if n == 0 || self.fit_box.is_none() {
             return;
         }
-        let neighbours: Vec<usize> = (1..=PREFETCH.min(n / 2)).flat_map(|d| [(self.index + d) % n, (self.index + n - d) % n]).collect();
+        let ahead = if self.perf.load_ahead { PREFETCH } else { self.loader.keep_only(self.index); 0 };
+        let neighbours: Vec<usize> = (1..=ahead.min(n / 2)).flat_map(|d| [(self.index + d) % n, (self.index + n - d) % n]).collect();
         // RAWs still developing: their embedded previews first (quick), the current one's foremost
         let preview = |i: usize| {
             let wants = self.raw_hdr && self.raw_preview_first && files::is_raw(&self.files[i]);
@@ -434,6 +448,7 @@ impl App {
                     self.redecode_raws();
                 }
             }
+            Action::Performance => self.show_perf = !self.show_perf,
             Action::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
         }
     }
@@ -491,6 +506,7 @@ impl eframe::App for App {
         self.loader.poll();
         self.update_fit_box(&ctx);
         self.handle_keys(&ctx);
+        self.track_load();
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if self.show_menu && !fullscreen {
@@ -508,17 +524,30 @@ impl eframe::App for App {
             });
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| self.view(ui));
+        if let Some((complete, failed)) = self.view_status {
+            self.perf.shown(complete, failed);
+        }
         self.update_title(&ctx);
         self.shortcuts_window(&ctx);
+        if self.show_perf && !self.perf.ui(&ctx, ctx.content_rect(), "hdrview") {
+            self.show_perf = false;
+        }
         for a in std::mem::take(&mut self.queued) {
             self.run(&ctx, a);
         }
+        // (a menu or toolbar pick moves on now, not at the next repaint)
+        self.track_load();
         self.advance_slideshow(&ctx);
         self.save_settings_if_changed();
     }
 }
 
 impl App {
+    /// Start timing the current image's load if it changed.
+    fn track_load(&mut self) {
+        self.perf.track(self.files.get(self.index).map(|p| (self.index, p.as_path())));
+    }
+
     /// Next image once the current one has been shown for the interval (counted from when it
     /// appeared, so a slow decode doesn't shorten its turn).
     fn advance_slideshow(&mut self, ctx: &egui::Context) {
@@ -599,6 +628,7 @@ impl App {
                 });
                 ui.separator();
                 self.check_item(ui, Action::PlayPause, self.anim_paused.is_none());
+                self.check_item(ui, Action::Performance, self.show_perf);
             });
             ui.menu_button("Go", |ui| {
                 self.item(ui, Action::Prev, has);
@@ -653,6 +683,8 @@ impl App {
             button(ui, "🎞", Action::Gallery, true, self.show_gallery);
             button(ui, "▶", Action::Slideshow, has, self.slideshow.is_some());
             button(ui, "⛶", Action::Fullscreen, true, false);
+            ui.separator();
+            button(ui, "⏱", Action::Performance, true, self.show_perf);
         });
     }
 
@@ -759,6 +791,7 @@ impl App {
                     ("Develop RAWs in HDR", "R"),
                     ("Cap HDR highlights (ImageGlass look)", "C"),
                     ("Play / pause animation", "P"),
+                    ("Performance metrics", "F8"),
                     ("Open file / folder", "Ctrl+O  Ctrl+Shift+O"),
                     ("Quit", "Q  Esc"),
                 ];
@@ -823,6 +856,7 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
 
         self.shown = None;
+        self.view_status = None;
         if self.files.is_empty() {
             self.request(false);
             ui.painter().text(view.center(), Align2::CENTER_CENTER, "Open an image with Ctrl+O", egui::FontId::proportional(18.0), Color32::GRAY);
@@ -839,7 +873,10 @@ impl App {
         let Some((_, any)) = full.clone().or_else(|| fit.clone()).or_else(|| preview.clone()) else {
             self.request(false);
             let msg = match self.loader.error(self.index) {
-                Some(e) => format!("Can't open {}:\n{e}", self.file_name()),
+                Some(e) => {
+                    self.view_status = Some((true, true));
+                    format!("Can't open {}:\n{e}", self.file_name())
+                }
                 None => "Loading…".into(),
             };
             ui.painter().text(view.center(), Align2::CENTER_CENTER, msg, egui::FontId::proportional(18.0), Color32::GRAY);
@@ -894,6 +931,7 @@ impl App {
         let Some((id, img)) = full.clone().or_else(|| fit.clone()).or_else(|| preview.clone()) else { return };
         let frame = self.animation_frame(ui.ctx(), &img);
         self.shown = Some((img.clone(), frame, s));
+        self.view_status = Some((preview.is_none() && !(need_full && full.is_none()), false));
         if visible.width() > 0.0 && visible.height() > 0.0 {
             let uv = [
                 (visible.min.x - rect.min.x) / size.x,

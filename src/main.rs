@@ -6,6 +6,7 @@ mod files;
 mod gallery;
 mod headroom;
 mod loader;
+mod perf;
 mod present;
 mod settings;
 mod title;

@@ -194,6 +194,11 @@ impl Loader {
         sh.running.clear();
     }
 
+    /// Forget every cached image but `index`'s (images in flight still arrive).
+    pub fn keep_only(&mut self, index: usize) {
+        self.cache.retain(|k, _| k.index == index);
+    }
+
     /// Forget everything (a new list of files).
     pub fn clear(&mut self) {
         self.invalidate(|_, _| true);
