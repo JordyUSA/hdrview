@@ -207,6 +207,39 @@ pub fn decode_file(path: &Path, target: &DecodeTarget) -> Result<HdrImage, Strin
     Ok(img)
 }
 
+/// A camera RAW's embedded preview, whatever its size, as a quick stand-in while the RAW
+/// develops (its source size scaled to the sensor's, so it lays out as the developed image will).
+pub fn decode_preview_file(path: &Path, target: &DecodeTarget) -> Result<HdrImage, String> {
+    let t0 = Instant::now();
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if !matches!(lightcraft_codecs::sniff(&bytes), Some(Format::RawTiffLike | Format::RawOther)) {
+        return Err("not a camera RAW".into());
+    }
+    let mut lin = other::raw_preview(&bytes, target)?;
+    if let Ok(info) = lightcraft_raw::probe_info(&bytes) {
+        let (dw, dh) = info.developed_size();
+        let (pw, ph) = lin.source;
+        // a preview of another shape is an edit's crop (some DNGs), not the photo as it develops
+        let shape = |a: f64, b: f64| a.max(b) / a.min(b).max(1.0);
+        // (or the whole sensor's, as an aspect-ratio crop is undone for the ImageGlass look)
+        let a = &info.active_area;
+        let same = |w: usize, h: usize| (shape(f64::from(pw), f64::from(ph)) / shape(w as f64, h as f64) - 1.0).abs() <= 0.03;
+        if !same(dw, dh) && !same(a.width, a.height) {
+            return Err(format!("the embedded preview ({pw}x{ph}) is cropped"));
+        }
+        let k = dw.max(dh) as f64 / f64::from(pw.max(ph).max(1));
+        if k > 1.0 {
+            lin.source = ((f64::from(pw) * k).round() as u32, (f64::from(ph) * k).round() as u32);
+        }
+    }
+    let file = FileMeta::read(path, &bytes);
+    drop(bytes);
+    let mut img = finish(lin, target);
+    img.file = file;
+    img.decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    Ok(img)
+}
+
 fn decode_linear(bytes: &[u8], target: &DecodeTarget) -> Result<Linear, String> {
     match lightcraft_codecs::sniff(bytes) {
         Some(Format::Png) => match png_hdr::decode(bytes, target)? {

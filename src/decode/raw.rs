@@ -3,6 +3,7 @@
 
 use lightcraft_color::REC2020;
 use lightcraft_raster::{Rgb32f, par_rows};
+use rayon::prelude::*;
 use lightcraft_raw::{Method, RawImage, color, highlight, profile::ProfileTables};
 
 #[path = "adobe_coeff.rs"]
@@ -112,9 +113,8 @@ pub(crate) fn develop(bytes: &[u8], target: &DecodeTarget, look: &RawLook, sdr: 
     let mut raw = lightcraft_raw::decode(bytes).map_err(|e| e.to_string())?;
     fill_matrix(&mut raw, look.match_imageglass);
     if look.match_imageglass {
-        // LibRaw ignores the in-camera aspect-ratio crop (a Panasonic shot in 16:9, a DNG's
-        // DefaultCrop): ImageGlass shows the whole active area
-        raw.crop = lightcraft_raw::Rect::new(0, 0, raw.active_area.width, raw.active_area.height);
+        raw.crop = without_aspect_crop(raw.crop, raw.active_area);
+        adjust_maximum(&mut raw);
     }
     let orientation = raw.orientation.to_exif();
     let (dw, dh) = raw.info().developed_size();
@@ -261,7 +261,8 @@ fn adobe_matrix(make: &str, model: &str) -> Option<lightcraft_color::Mat3> {
 /// percentile of the [0, 1]-clipped picture (`auto_bright_thr` 1 %, LibRaw's 8192-bin
 /// histogram); encode with the BT.709 curve (`gamm` 0.45 / 4.5) and decode as sRGB.
 /// That is ImageGlass's picture; below middle grey ([`HDR_KNEE`]) exactly so. Above, it is lifted
-/// into HDR (hue kept, see [`HighlightExpansion`]), what LibRaw clips flat rising beyond; `cap`:
+/// into HDR (hue kept, see [`HighlightExpansion`]), what LibRaw clips flat rising beyond in the
+/// colour LibRaw clips it to; `cap`:
 /// only as much as this photo takes without large areas glaring
 /// ([`HighlightExpansion::for_image`]). The viewer eases the result into whatever headroom the
 /// display has. Linear sRGB out.
@@ -307,7 +308,11 @@ fn imageglass_tone(image: &mut Rgb32f, m: &[[f32; 3]; 3], wb: [f32; 3], cap: boo
         for p in row {
             let m = p[0].max(p[1]).max(p[2]);
             if m > HDR_KNEE {
-                *p = p.map(|v| v * expand.apply(m) / m);
+                // past ImageGlass's white, ImageGlass's colour (each channel clipped there), brighter:
+                // a star's or glint's demosaic false colour, a rebuilt highlight's guessed one, stays
+                // as near white as ImageGlass shows it instead of lit up purple
+                let k = expand.apply(m);
+                *p = if m > 1.0 { p.map(|v| v.min(1.0) * k) } else { p.map(|v| v * k / m) };
             }
         }
     });
@@ -382,6 +387,51 @@ impl HighlightExpansion {
             self.u_white + self.lift + self.ease * (1.0 - (-(u - self.u_white) / self.ease).exp())
         };
         HDR_KNEE * f.exp2()
+    }
+}
+
+/// LibRaw ignores the in-camera aspect-ratio crop (a Panasonic shot in 16:9 or 1:1), so
+/// ImageGlass shows the whole sensor: undo a crop that cuts more than 5 % off a side's length,
+/// keeping the few-pixel border trims (ARW and NEF active areas hold junk columns there).
+fn without_aspect_crop(crop: lightcraft_raw::Rect, active: lightcraft_raw::Rect) -> lightcraft_raw::Rect {
+    let mut c = crop;
+    if c.width > 0 && (c.width as f32) < 0.95 * active.width as f32 {
+        (c.x, c.width) = (0, active.width);
+    }
+    if c.height > 0 && (c.height as f32) < 0.95 * active.height as f32 {
+        (c.y, c.height) = (0, active.height);
+    }
+    c
+}
+
+/// LibRaw's `adjust_maximum_thr` (0.75 by default): when the brightest sample, above black, is
+/// under the white level the file states but over 3/4 of it, that is where the sensor really
+/// saturates, and it becomes white. Otherwise a blown green stops short of white while white
+/// balance lifts red and blue past it: magenta highlights LibRaw (ImageGlass) doesn't show.
+fn adjust_maximum(raw: &mut RawImage) {
+    const THRESHOLD: f32 = 0.75;
+    let (a, cpp) = (raw.active_area, raw.cpp);
+    let rows: Vec<usize> = (a.y..a.y + a.height).collect();
+    let max = rows
+        .par_iter()
+        .map(|&y| {
+            let mut m = f32::MIN;
+            for x in a.x..a.x + a.width {
+                for s in 0..cpp {
+                    let v = raw.data.get((y * raw.width + x) * cpp + s) - raw.black.at(x - a.x, y - a.y, s, cpp);
+                    m = m.max(v);
+                }
+            }
+            m
+        })
+        .reduce(|| f32::MIN, f32::max);
+    let black = raw.black.mean();
+    for w in &mut raw.white {
+        let range = *w - black;
+        if max > THRESHOLD * range && max < range {
+            log::debug!("white level {w} lowered to the data's maximum {}", black + max);
+            *w = black + max;
+        }
     }
 }
 
@@ -561,6 +611,18 @@ mod tests {
 #[cfg(test)]
 mod imageglass_dump {
     use super::*;
+
+    /// `HDRVIEW_RAWS=<file>…` (newline-separated): active area and default crop of each.
+    #[test]
+    #[ignore]
+    fn areas() {
+        let Ok(list) = std::env::var("HDRVIEW_RAWS") else { return };
+        for path in list.lines() {
+            let Ok(raw) = std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| lightcraft_raw::decode(&b).map_err(|e| e.to_string())) else { continue };
+            let (a, c) = (raw.active_area, raw.crop);
+            println!("AREA {path}\t{:?}\t{}x{}\t{}x{}+{}+{}", raw.format, a.width, a.height, c.width, c.height, c.x, c.y);
+        }
+    }
 
     /// `HDRVIEW_RAW=<file> HDRVIEW_DUMP=<out>`: the ImageGlass-matched develop at full size, as
     /// `w h` (u32 LE) then linear sRGB f32 RGB, for comparing with LibRaw.

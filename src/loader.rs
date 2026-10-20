@@ -9,9 +9,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::decode::{self, DecodeTarget, HdrImage};
 
-/// Screen-size (fast first paint) or full resolution (zoomed in).
+/// A RAW's embedded preview (shown while it develops), screen-size (fast first paint) or full
+/// resolution (zoomed in).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Level {
+    Preview,
     Fit,
     Full,
 }
@@ -62,6 +64,8 @@ pub struct Loader {
     rx: Receiver<Done>,
     cache: HashMap<Key, Entry>,
     errors: HashMap<usize, String>,
+    /// Images whose preview couldn't be had (not a RAW, or none embedded): not asked again.
+    no_preview: HashSet<usize>,
     /// Keys the view wants now (never evicted).
     wanted: HashSet<Key>,
     /// Bumped to drop every result still in flight (a new folder or screen size).
@@ -87,6 +91,7 @@ impl Loader {
             rx,
             cache: HashMap::new(),
             errors: HashMap::new(),
+            no_preview: HashSet::new(),
             wanted: HashSet::new(),
             epoch: Arc::default(),
             budget,
@@ -109,6 +114,10 @@ impl Loader {
                     self.cache.insert(done.key, Entry { id: self.next_id, image: Arc::new(image), last_used: self.tick, stale: false });
                     self.errors.remove(&done.key.index);
                 }
+                Err(e) if done.key.level == Level::Preview => {
+                    log::debug!("preview {}: {e}", done.key.index);
+                    self.no_preview.insert(done.key.index);
+                }
                 Err(e) => {
                     log::warn!("image {}: {e}", done.key.index);
                     self.errors.insert(done.key.index, e);
@@ -127,7 +136,9 @@ impl Loader {
         let mut sh = lock.lock().unwrap_or_else(PoisonError::into_inner);
         sh.queue.clear();
         for (key, path) in keys {
-            if self.cache.get(key).is_some_and(|e| !e.stale) || sh.running.contains(key) || self.errors.contains_key(&key.index) {
+            if self.cache.get(key).is_some_and(|e| !e.stale) || sh.running.contains(key) || self.errors.contains_key(&key.index)
+                || (key.level == Level::Preview && self.no_preview.contains(&key.index))
+            {
                 continue;
             }
             sh.queue.push_back(Job { key: *key, path: path.clone(), target: target(key.level), epoch });
@@ -145,6 +156,11 @@ impl Loader {
             e.last_used = tick;
             (e.id, e.image.clone())
         })
+    }
+
+    /// Whether `key` is cached (up to date or not).
+    pub fn has(&self, key: Key) -> bool {
+        self.cache.contains_key(&key)
     }
 
     /// Whether `key`'s cached image is waiting to be replaced (see [`Loader::refresh`]).
@@ -182,13 +198,20 @@ impl Loader {
     pub fn clear(&mut self) {
         self.invalidate(|_, _| true);
         self.errors.clear();
+        self.no_preview.clear();
     }
 
-    /// Full-resolution images go as soon as they aren't wanted; then least recently used
+    /// Full-resolution images go as soon as they aren't wanted, previews once their image has
+    /// developed; then least recently used
     /// images that aren't wanted until the cache fits its budget.
     fn evict(&mut self) {
         let wanted = &self.wanted;
-        self.cache.retain(|k, _| k.level == Level::Fit || wanted.contains(k));
+        let developed: HashSet<usize> = self.cache.iter().filter(|(k, e)| k.level == Level::Fit && !e.stale).map(|(k, _)| k.index).collect();
+        self.cache.retain(|k, _| match k.level {
+            Level::Fit => true,
+            Level::Full => wanted.contains(k),
+            Level::Preview => !developed.contains(&k.index),
+        });
         let mut total: usize = self.cache.values().map(|e| e.image.bytes()).sum();
         while total > self.budget {
             let victim = self.cache.iter().filter(|(k, _)| !wanted.contains(k)).min_by_key(|(_, e)| e.last_used).map(|(k, _)| *k);
@@ -214,7 +237,10 @@ fn worker(shared: &(Mutex<Shared>, Condvar), tx: &Sender<Done>, ctx: &egui::Cont
                 sh = cv.wait(sh).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let result = decode::decode_file(&job.path, &job.target);
+        let result = match job.key.level {
+            Level::Preview => decode::decode_preview_file(&job.path, &job.target),
+            _ => decode::decode_file(&job.path, &job.target),
+        };
         if let Ok(img) = &result {
             log::debug!("decoded {} ({:?}) {}x{} in {:.0} ms", job.path.display(), job.key.level, img.width, img.height, img.decode_ms);
         }

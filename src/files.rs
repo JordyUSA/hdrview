@@ -9,6 +9,13 @@ pub const EXTENSIONS: &[&str] = &[
     "hdr", "pic", "dng", "cr2", "cr3", "nef", "nrw", "arw", "raf", "rw2", "pef", "srw", "orf", "3fr", "fff", "erf", "iiq",
 ];
 
+/// Camera RAW extensions (lowercase).
+const RAW_EXTENSIONS: &[&str] = &["dng", "cr2", "cr3", "nef", "nrw", "arw", "raf", "rw2", "pef", "srw", "orf", "3fr", "fff", "erf", "iiq"];
+
+pub fn is_raw(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| RAW_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 pub fn is_image(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }

@@ -12,6 +12,8 @@ pub struct Settings {
     pub manual_headroom: Option<f32>,
     pub raw_hdr: bool,
     pub raw_look: RawLook,
+    /// Show a RAW's embedded preview while it develops.
+    pub raw_preview_first: bool,
     pub show_info: bool,
     pub show_menu: bool,
     pub show_toolbar: bool,
@@ -30,6 +32,7 @@ impl Default for Settings {
             manual_headroom: None,
             raw_hdr: false,
             raw_look: RawLook::default(),
+            raw_preview_first: true,
             show_info: false,
             show_menu: true,
             show_toolbar: true,
@@ -85,6 +88,7 @@ impl Settings {
              raw_rebuild_highlights = {}\n\
              raw_match_imageglass = {}\n\
              raw_cap_highlights = {}\n\
+             raw_preview_first = {}\n\
              show_info = {}\n\
              show_menu = {}\n\
              show_toolbar = {}\n\
@@ -100,6 +104,7 @@ impl Settings {
             l.rebuild_highlights,
             l.match_imageglass,
             l.cap_highlights,
+            self.raw_preview_first,
             self.show_info,
             self.show_menu,
             self.show_toolbar,
@@ -127,6 +132,7 @@ impl Settings {
                 "raw_rebuild_highlights" => s.raw_look.rebuild_highlights = flag.unwrap_or(s.raw_look.rebuild_highlights),
                 "raw_match_imageglass" => s.raw_look.match_imageglass = flag.unwrap_or(s.raw_look.match_imageglass),
                 "raw_cap_highlights" => s.raw_look.cap_highlights = flag.unwrap_or(s.raw_look.cap_highlights),
+                "raw_preview_first" => s.raw_preview_first = flag.unwrap_or(s.raw_preview_first),
                 "show_info" => s.show_info = flag.unwrap_or(s.show_info),
                 "show_menu" => s.show_menu = flag.unwrap_or(s.show_menu),
                 "show_toolbar" => s.show_toolbar = flag.unwrap_or(s.show_toolbar),
@@ -151,6 +157,7 @@ mod tests {
             manual_headroom: Some(3.25),
             raw_hdr: true,
             raw_look: RawLook { exposure: -0.5, contrast: 0.3, saturation: 1.4, profile: false, rebuild_highlights: false, match_imageglass: true, cap_highlights: true },
+            raw_preview_first: false,
             show_info: true,
             show_menu: false,
             show_toolbar: false,

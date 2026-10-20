@@ -173,6 +173,8 @@ pub struct App {
     raw_hdr: bool,
     /// How developed RAWs look.
     raw_look: RawLook,
+    /// Show a RAW's embedded preview while it develops.
+    raw_preview_first: bool,
     show_info: bool,
     show_menu: bool,
     show_toolbar: bool,
@@ -223,6 +225,7 @@ impl App {
             probe,
             raw_hdr: std::env::var("HDRVIEW_RAW_HDR").map_or(saved.raw_hdr, |v| v == "1"),
             raw_look: saved.raw_look,
+            raw_preview_first: saved.raw_preview_first,
             show_info: saved.show_info,
             show_menu: saved.show_menu,
             show_toolbar: saved.show_toolbar,
@@ -264,6 +267,7 @@ impl App {
             manual_headroom: self.manual_headroom,
             raw_hdr: self.raw_hdr,
             raw_look: self.raw_look,
+            raw_preview_first: self.raw_preview_first,
             show_info: self.show_info,
             show_menu: self.show_menu,
             show_toolbar: self.show_toolbar,
@@ -319,11 +323,11 @@ impl App {
     fn target(&self, level: Level) -> DecodeTarget {
         DecodeTarget {
             fit: match level {
-                Level::Fit => self.fit_box,
+                Level::Preview | Level::Fit => self.fit_box,
                 Level::Full => None,
             },
             max_side: self.presenter.as_ref().map_or(8192, |p| p.max_side),
-            raw_hdr: self.raw_hdr.then_some(self.raw_look),
+            raw_hdr: (self.raw_hdr && level != Level::Preview).then_some(self.raw_look),
         }
     }
 
@@ -333,23 +337,28 @@ impl App {
         if n == 0 || self.fit_box.is_none() {
             return;
         }
-        let mut keys = vec![(Key { index: self.index, level: Level::Fit }, self.files[self.index].clone())];
+        let neighbours: Vec<usize> = (1..=PREFETCH.min(n / 2)).flat_map(|d| [(self.index + d) % n, (self.index + n - d) % n]).collect();
+        // RAWs still developing: their embedded previews first (quick), the current one's foremost
+        let preview = |i: usize| {
+            let wants = self.raw_hdr && self.raw_preview_first && files::is_raw(&self.files[i]);
+            (wants && !self.loader.has(Key { index: i, level: Level::Fit })).then(|| (Key { index: i, level: Level::Preview }, self.files[i].clone()))
+        };
+        let mut keys: Vec<(Key, PathBuf)> = preview(self.index).into_iter().collect();
+        keys.push((Key { index: self.index, level: Level::Fit }, self.files[self.index].clone()));
         if need_full {
             keys.push((Key { index: self.index, level: Level::Full }, self.files[self.index].clone()));
         }
-        for d in 1..=PREFETCH.min(n / 2) {
-            for i in [(self.index + d) % n, (self.index + n - d) % n] {
-                keys.push((Key { index: i, level: Level::Fit }, self.files[i].clone()));
-            }
-        }
+        keys.extend(neighbours.iter().filter_map(|&i| preview(i)));
+        keys.extend(neighbours.iter().map(|&i| (Key { index: i, level: Level::Fit }, self.files[i].clone())));
         keys.dedup_by_key(|(k, _)| *k);
-        let targets = (self.target(Level::Fit), self.target(Level::Full));
-        self.loader.want(&keys, |l| if l == Level::Fit { targets.0 } else { targets.1 });
+        let targets = [Level::Preview, Level::Fit, Level::Full].map(|l| self.target(l));
+        self.loader.want(&keys, |l| targets[l as usize]);
     }
 
     /// Decode the RAWs again (the RAW mode or look changed).
     fn redecode_raws(&mut self) {
-        self.loader.refresh(|_, img| img.format == "raw");
+        // (a preview is the camera's, whatever the look)
+        self.loader.refresh(|k, img| k.level != Level::Preview && img.format == "raw");
     }
 
     fn set_manual_headroom(&mut self, h: Option<f32>) {
@@ -677,7 +686,11 @@ impl App {
         ui.separator();
         self.check_item(ui, Action::RawHdr, self.raw_hdr);
         ui.label(egui::RichText::new("RAWs: sensor data in HDR, or the camera's SDR preview").small().weak());
-        ui.add_enabled_ui(self.raw_hdr, |ui| self.raw_look_ui(ui));
+        ui.add_enabled_ui(self.raw_hdr, |ui| {
+            ui.checkbox(&mut self.raw_preview_first, "Show the embedded preview while developing")
+                .on_hover_text("Moving through RAWs, show the camera's quick SDR preview until the HDR develop is ready");
+            self.raw_look_ui(ui);
+        });
     }
 
     /// The look of developed RAWs: presets, sliders (applied when let go), switches.
@@ -821,7 +834,9 @@ impl App {
         let fit = self.loader.get(fit_key);
         // an outdated full-resolution picture gives way to an up-to-date screen-size one
         let full = self.loader.get(full_key).filter(|_| !(self.loader.is_stale(full_key) && fit.is_some() && !self.loader.is_stale(fit_key)));
-        let Some((_, any)) = full.clone().or_else(|| fit.clone()) else {
+        // a RAW's embedded preview stands in while it develops
+        let preview = if full.is_none() && fit.is_none() { self.loader.get(Key { index: self.index, level: Level::Preview }) } else { None };
+        let Some((_, any)) = full.clone().or_else(|| fit.clone()).or_else(|| preview.clone()) else {
             self.request(false);
             let msg = match self.loader.error(self.index) {
                 Some(e) => format!("Can't open {}:\n{e}", self.file_name()),
@@ -876,11 +891,7 @@ impl App {
         let need_full = fit.as_ref().is_some_and(|(_, f)| (src0.x * s) > f.width as f32 * 1.01);
         self.request(need_full);
 
-        let (id, img) = match (&full, &fit) {
-            (Some(f), _) => f.clone(),
-            (None, Some(f)) => f.clone(),
-            (None, None) => return,
-        };
+        let Some((id, img)) = full.clone().or_else(|| fit.clone()).or_else(|| preview.clone()) else { return };
         let frame = self.animation_frame(ui.ctx(), &img);
         self.shown = Some((img.clone(), frame, s));
         if visible.width() > 0.0 && visible.height() > 0.0 {
@@ -898,7 +909,14 @@ impl App {
         }
 
         if self.show_info {
-            self.info_overlay(ui, view, &img, frame, s, need_full && full.is_none());
+            let loading = if preview.is_some() {
+                "  (developing RAW…)"
+            } else if need_full && full.is_none() {
+                "  (loading full resolution…)"
+            } else {
+                ""
+            };
+            self.info_overlay(ui, view, &img, frame, s, loading);
         }
     }
 
@@ -922,7 +940,7 @@ impl App {
         self.files.get(self.index).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
-    fn info_overlay(&self, ui: &egui::Ui, view: Rect, img: &crate::decode::HdrImage, frame: usize, scale: f32, loading_full: bool) {
+    fn info_overlay(&self, ui: &egui::Ui, view: Rect, img: &crate::decode::HdrImage, frame: usize, scale: f32, loading: &str) {
         let hdr = self.presenter.as_ref().is_some_and(|p| p.hdr);
         let lines = [
             format!("{}  ({}/{})", self.file_name(), self.index + 1, self.files.len()),
@@ -938,7 +956,7 @@ impl App {
             format!(
                 "zoom {:.0} %{}{}",
                 scale * 100.0,
-                if loading_full { "  (loading full resolution…)" } else { "" },
+                loading,
                 img.animation.as_ref().map_or(String::new(), |a| format!(
                     "   frame {}/{} ({:.1} s){}",
                     frame + 1,
