@@ -9,7 +9,7 @@ description = "Fast image viewer that shows HDR photos in HDR (scRGB surface), w
 [dependencies]
 eframe = { version = "0.36", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
 egui = "0.36"
-egui-wgpu = { version = "0.36", default-features = false }
+egui-wgpu = { version = "0.36", default-features = false, features = ["hdr-metadata"] }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "dx12", "wgsl"] }
 
 lightcraft-codecs = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975", default-features = false, features = ["parallel", "jxl", "heif"] }
@@ -59,15 +59,15 @@ opt-level = 3
 
 # eframe 0.36.2 + emilk/egui#8703 (`SurfaceConfig::prefer_hdr`), the same branch LightCraft uses
 [patch.crates-io]
-ecolor = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
-eframe = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
-egui = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
-egui-wgpu = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
-egui-winit = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
-egui_glow = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
-emath = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
-epaint = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
-epaint_default_fonts = { git = "https://github.com/JordyUSA/egui", branch = "egui-wgpu-hdr-surface-0.36.2" }
+ecolor = { path = "../egui-hdr/crates/ecolor" }
+eframe = { path = "../egui-hdr/crates/eframe" }
+egui = { path = "../egui-hdr/crates/egui" }
+egui-wgpu = { path = "../egui-hdr/crates/egui-wgpu" }
+egui-winit = { path = "../egui-hdr/crates/egui-winit" }
+egui_glow = { path = "../egui-hdr/crates/egui_glow" }
+emath = { path = "../egui-hdr/crates/emath" }
+epaint = { path = "../egui-hdr/crates/epaint" }
+epaint_default_fonts = { path = "../egui-hdr/crates/epaint_default_fonts" }
 
 [dev-dependencies]
 pollster = "0.4"

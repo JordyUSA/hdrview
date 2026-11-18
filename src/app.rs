@@ -507,6 +507,9 @@ impl eframe::App for App {
         self.update_fit_box(&ctx);
         self.handle_keys(&ctx);
         self.track_load();
+        // tell the compositor how bright the image gets (scRGB `headroom`): without it KWin 6.8
+        // takes scRGB 1.0 as the content's peak and clips every highlight to SDR white
+        egui_wgpu::set_hdr_metadata(Some(egui_wgpu::HdrMetadata::srgb_with_headroom(self.headroom())));
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if self.show_menu && !fullscreen {
