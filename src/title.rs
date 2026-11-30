@@ -129,6 +129,8 @@ pub struct Status<'a> {
     pub zoom: Option<f32>,
     /// Shown rotated (the file itself is untouched): marked `*`.
     pub changed: bool,
+    /// RAWs developed in HDR are shown in SDR.
+    pub raws_as_sdr: bool,
 }
 
 pub const APP_NAME: &str = "hdrview";
@@ -152,7 +154,7 @@ fn value(tag: Tag, s: &Status<'_>) -> Option<String> {
         Tag::Dimension => img.map(|i| format!("{}×{}", group(i.source_width as f32, 0), group(i.source_height as f32, 0))),
         Tag::FileSize => file.map(|f| size(f.size)),
         Tag::ColorSpace => img.map(|i| i.space.to_string()),
-        Tag::HdrInfo => img.and_then(hdr_info),
+        Tag::HdrInfo => img.filter(|i| !i.made_sdr(s.raws_as_sdr)).and_then(hdr_info),
         Tag::ExifRating => file?.rating.filter(|r| *r > 0).map(|r| stars(r as usize)),
         Tag::DateTimeAuto => file.and_then(|f| taken(f).or_else(|| modified(f))),
         Tag::ExifDateTimeOriginal => file.and_then(taken),

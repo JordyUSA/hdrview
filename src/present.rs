@@ -20,7 +20,8 @@ const SHADER: &str = r"
 // headroom (log2), gain.w = 1 for a single-channel map (R8); m0..m2: base primaries → sRGB
 // rows, applied after the gain. gmin.w: how far below the headroom the roll-off starts (0: none).
 // gmax.w: the filter (0: the sampler's, 2: bicubic, 3: Lanczos; also how far each reaches);
-// ginv_gamma.w: texels per screen pixel.
+// ginv_gamma.w: texels per screen pixel. goff_base.w: 1 to show a RAW developed in HDR in SDR,
+// which goff_alt.w stops were lifted for (see `ToSdr`).
 struct Params {
     misc: vec4<f32>, uv: vec4<f32>,
     gmin: vec4<f32>, gmax: vec4<f32>, ginv_gamma: vec4<f32>, goff_base: vec4<f32>, goff_alt: vec4<f32>,
@@ -66,6 +67,21 @@ fn roll_off(c: vec3<f32>, h: f32) -> vec3<f32> {
         return c * (mapped / m);
     }
     return c;
+}
+
+// `ToSdr::apply`: undo the lift of the highlights
+fn unlift(c: vec3<f32>, lift: f32) -> vec3<f32> {
+    let knee = 0.18;
+    let m = max(c.r, max(c.g, c.b));
+    if (m <= knee) { return c; }
+    let white = log2(1.0 / knee);
+    let stops = log2(m / knee);
+    if (stops >= white + lift) { return c / m; }
+    var t = stops / (white + lift);
+    for (var i = 0; i < 5; i++) {
+        t -= (white * t + lift * t * t * (3.0 - 2.0 * t) - stops) / (white + 6.0 * lift * t * (1.0 - t));
+    }
+    return c * (knee * exp2(white * t) / m);
 }
 
 const PI: f32 = 3.14159265;
@@ -145,6 +161,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         c = vec3<f32>(dot(params.m0.xyz, lin), dot(params.m1.xyz, lin), dot(params.m2.xyz, lin));
     }
     c = max(c, vec3<f32>(0.0));
+    if (params.goff_base.w > 0.5) { c = unlift(c, params.goff_alt.w); }
     if (params.misc.y > 0.5) {
         let sdr = min(roll_off(c, 1.0), vec3<f32>(1.0));
         return vec4<f32>(select(sdr, srgb_encode(sdr), params.misc.z > 0.5), 1.0);
@@ -332,6 +349,7 @@ struct Callback {
     encode_srgb: bool,
     sampling: Sampling,
     texels_per_px: f32,
+    as_sdr: bool,
 }
 
 impl CallbackTrait for Callback {
@@ -346,7 +364,7 @@ impl CallbackTrait for Callback {
         if let Some(r) = resources.get_mut::<Resources>() {
             r.upload(device, queue, self.key, &self.image, self.frame);
             let h = if self.headroom.is_finite() { self.headroom.max(0.0) } else { 0.0 };
-            let params = params(&self.image, h, self.sdr, self.encode_srgb, self.uv, self.rotation, self.sampling, self.texels_per_px);
+            let params = params(&self.image, h, self.sdr, self.encode_srgb, self.uv, self.rotation, self.sampling, self.texels_per_px, self.as_sdr);
             queue.write_buffer(&r.params, 0, bytemuck::cast_slice(&params));
         }
         Vec::new()
@@ -420,11 +438,13 @@ fn params(
     rotation: u8,
     sampling: Sampling,
     texels_per_px: f32,
+    as_sdr: bool,
 ) -> [f32; PARAMS_LEN] {
     let flag = |b: bool| if b { 1.0f32 } else { 0.0 };
     let v3 = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
     let m = img.to_srgb;
-    let room = img.roll_off_room(if sdr { 1.0 } else { headroom });
+    let unlift = img.to_sdr.filter(|_| as_sdr);
+    let room = if unlift.is_some() { 0.0 } else { img.roll_off_room(if sdr { 1.0 } else { headroom }) };
     let (gmin, gmax, ginv, gob, goa, gain) = match &img.gain {
         Some(g) => {
             let mt = &g.meta;
@@ -439,8 +459,8 @@ fn params(
         v3(gmin, room),
         v3(gmax, sampling.reach()),
         v3(ginv, texels_per_px),
-        v3(gob, 0.0),
-        v3(goa, 0.0),
+        v3(gob, flag(unlift.is_some())),
+        v3(goa, unlift.map_or(0.0, |u| u.lift)),
         gain,
         v3(m[0], 0.0),
         v3(m[1], 0.0),
@@ -469,6 +489,8 @@ pub struct Draw<'a> {
     pub sampling: Sampling,
     /// Texels to a screen pixel.
     pub texels_per_px: f32,
+    /// Show a RAW developed in HDR in SDR (if it can be: see `HdrImage::to_sdr`).
+    pub as_sdr: bool,
 }
 
 /// The window's image presenter.
@@ -514,6 +536,7 @@ impl Presenter {
             encode_srgb: self.encode_srgb,
             sampling: d.sampling,
             texels_per_px: d.texels_per_px,
+            as_sdr: d.as_sdr,
         };
         painter.add(egui_wgpu::Callback::new_paint_callback(rect, cb));
     }
@@ -527,11 +550,11 @@ mod tests {
 
     /// Render `img` offscreen (1 texel per pixel) and read back the scRGB values.
     fn render(img: &HdrImage, headroom: f32) -> Option<Vec<[f32; 3]>> {
-        render_at(img, headroom, (img.width, img.height), 0, Sampling::Linear)
+        render_at(img, headroom, (img.width, img.height), 0, Sampling::Linear, false)
     }
 
     /// Render all of `img`, rotated, at `size` with `sampling`.
-    fn render_at(img: &HdrImage, headroom: f32, size: (u32, u32), rotation: u8, sampling: Sampling) -> Option<Vec<[f32; 3]>> {
+    fn render_at(img: &HdrImage, headroom: f32, size: (u32, u32), rotation: u8, sampling: Sampling, as_sdr: bool) -> Option<Vec<[f32; 3]>> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
@@ -549,7 +572,7 @@ mod tests {
             view_formats: &[],
         });
         let across = if rotation % 2 == 1 { size.1 } else { size.0 };
-        let p = params(img, headroom, false, false, [0.0, 0.0, 1.0, 1.0], rotation, sampling, img.width as f32 / across as f32);
+        let p = params(img, headroom, false, false, [0.0, 0.0, 1.0, 1.0], rotation, sampling, img.width as f32 / across as f32, as_sdr);
         queue.write_buffer(&r.params, 0, bytemuck::cast_slice(&p));
         let row = (size.0 * 8).next_multiple_of(256); // bytes_per_row alignment
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -608,6 +631,7 @@ mod tests {
             gain: Some(GainTexture { width: w as u32, height: h as u32, channels: 1, data: codes.clone(), meta }),
             raw_preview: false,
             raw_mode: crate::decode::RawMode::Preview,
+            to_sdr: None,
             animation: None,
             to_srgb,
             kind: HdrKind::GainMap { alternate: 4.0 },
@@ -672,6 +696,27 @@ mod tests {
     }
 
     #[test]
+    fn gpu_shows_hdr_raws_in_sdr_as_the_cpu_does() {
+        let px: Vec<[f32; 3]> = (0..200).map(|i| i as f32 / 50.0).map(|v| [v, v * 0.6, v * 0.1]).collect();
+        for lift in [1.0, 0.17, 0.0] {
+            let to_sdr = crate::decode::ToSdr { lift };
+            let img = HdrImage { to_sdr: Some(to_sdr), ..HdrImage::test_row(HdrKind::Raw, &px) };
+            let Some(sdr) = render_at(&img, 3.0, (200, 1), 0, Sampling::Nearest, true) else {
+                eprintln!("no GPU adapter: skipped");
+                return;
+            };
+            for (got, c) in sdr.iter().zip(&px) {
+                let want = to_sdr.apply(*c);
+                assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3), "{c:?} (lift {lift}): {got:?} for {want:?}");
+                assert!(got.iter().all(|v| *v <= 1.001));
+            }
+            // and as it is, in HDR
+            let hdr = render_at(&img, 8.0, (200, 1), 0, Sampling::Nearest, false).unwrap();
+            assert!(hdr.iter().zip(&px).all(|(a, b)| (a[0] - b[0]).abs() < 4e-3));
+        }
+    }
+
+    #[test]
     fn filters_are_picked_by_zoom() {
         let pick = |e, s, t| Sampling::new(e, s, t, false);
         assert_eq!(pick(Enlarge::Auto, Shrink::Lanczos, 0.6), Sampling::Linear);
@@ -691,7 +736,7 @@ mod tests {
     #[test]
     fn gpu_filters_keep_flat_colour_pixels_and_range() {
         let flat = image(8, 8, |_, _| 0.37);
-        if render_at(&flat, 16.0, (8, 8), 0, Sampling::Nearest).is_none() {
+        if render_at(&flat, 16.0, (8, 8), 0, Sampling::Nearest, false).is_none() {
             eprintln!("no GPU adapter: skipped");
             return;
         }
@@ -699,11 +744,11 @@ mod tests {
         let spot = image(16, 16, |x, y| if (6..9).contains(&x) && (6..9).contains(&y) { 12.0 } else { 0.2 });
         for sampling in [Sampling::Linear, Sampling::Bicubic, Sampling::Lanczos] {
             for size in [(3, 3), (5, 7), (8, 8), (29, 31)] {
-                let px = render_at(&flat, 16.0, size, 0, sampling).unwrap();
+                let px = render_at(&flat, 16.0, size, 0, sampling, false).unwrap();
                 assert!(px.iter().flatten().all(|v| (v - 0.37).abs() < 1e-3), "{sampling:?} {size:?}");
             }
             for size in [(8, 8), (16, 16), (50, 50)] {
-                let px = render_at(&spot, 16.0, size, 0, sampling).unwrap();
+                let px = render_at(&spot, 16.0, size, 0, sampling, false).unwrap();
                 assert!(px.iter().flatten().all(|v| (0.199..=12.01).contains(v)), "{sampling:?} {size:?} has halos");
                 // the corners stay the background's
                 assert!((px[0][0] - 0.2).abs() < 1e-3 && (px[px.len() - 1][0] - 0.2).abs() < 1e-3);
@@ -711,14 +756,14 @@ mod tests {
         }
         // bicubic and Lanczos are not just bilinear
         let edge = image(8, 1, |x, _| if x < 4 { 0.1 } else { 1.0 });
-        let [linear, cubic, lanczos] = [Sampling::Linear, Sampling::Bicubic, Sampling::Lanczos].map(|s| render_at(&edge, 16.0, (64, 1), 0, s).unwrap());
+        let [linear, cubic, lanczos] = [Sampling::Linear, Sampling::Bicubic, Sampling::Lanczos].map(|s| render_at(&edge, 16.0, (64, 1), 0, s, false).unwrap());
         assert!(linear != cubic && cubic != lanczos);
     }
 
     #[test]
     fn gpu_filters_turn_with_the_image_and_keep_its_pixels() {
         let img = image(5, 3, |x, y| 0.1 + (x + 5 * y) as f32 * 0.05);
-        let Some(plain) = render_at(&img, 16.0, (5, 3), 0, Sampling::Nearest) else {
+        let Some(plain) = render_at(&img, 16.0, (5, 3), 0, Sampling::Nearest, false) else {
             eprintln!("no GPU adapter: skipped");
             return;
         };
@@ -728,7 +773,7 @@ mod tests {
         for sampling in [Sampling::Nearest, Sampling::Linear, Sampling::Bicubic, Sampling::Lanczos] {
             for rotation in 0..4u8 {
                 let (w, h) = if rotation % 2 == 1 { (3, 5) } else { (5, 3) };
-                let px = render_at(&img, 16.0, (w, h), rotation, sampling).unwrap();
+                let px = render_at(&img, 16.0, (w, h), rotation, sampling, false).unwrap();
                 for y in 0..h {
                     for x in 0..w {
                         let (sx, sy) = match rotation {
@@ -752,7 +797,7 @@ mod tests {
         let img = image(7680, 4320, |x, y| ((x ^ y) & 255) as f32 / 255.0);
         for sampling in [Sampling::Linear, Sampling::Linear, Sampling::Bicubic, Sampling::Lanczos] {
             let t = std::time::Instant::now();
-            let drawn = render_at(&img, 4.0, (3840, 2160), 0, sampling).is_some();
+            let drawn = render_at(&img, 4.0, (3840, 2160), 0, sampling, false).is_some();
             println!("{sampling:?}: {:.0} ms (drawn: {drawn})", t.elapsed().as_secs_f64() * 1000.0);
         }
     }

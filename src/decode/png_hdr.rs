@@ -143,6 +143,7 @@ pub(crate) fn decode(bytes: &[u8], target: &DecodeTarget) -> Result<Option<Linea
         source: (w as u32, h as u32),
         gain: None,
         raw_preview: false,
+        to_sdr: None,
         animation: None,
     }))
 }

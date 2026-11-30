@@ -169,17 +169,17 @@ impl WheelSteps {
     }
 }
 
-/// What to say over a RAW (decoded for `shown`, now wanted as `wanted`) that isn't what was asked
-/// for: `preview` is its embedded preview; `failed`: it can't be decoded as wanted.
-fn raw_status(shown: RawMode, wanted: RawMode, preview: bool, failed: bool) -> Option<&'static str> {
+/// What to say over a RAW (decoded for `shown`, now wanted as `wanted`, to be seen in HDR or not:
+/// `hdr`) that isn't what was asked for: `preview` is its embedded preview; `failed`: it can't be decoded as wanted.
+fn raw_status(shown: RawMode, wanted: RawMode, hdr: bool, preview: bool, failed: bool) -> Option<&'static str> {
     let updating = shown != wanted && !failed;
-    match (wanted, preview) {
-        (RawMode::Hdr(_), true) if updating => Some("SDR preview · developing HDR…"),
-        (RawMode::Hdr(_), true) => Some("SDR preview · HDR developing failed"),
-        (RawMode::Sdr(_), true) if updating => Some("SDR preview · developing SDR…"),
-        (RawMode::Sdr(_), true) => Some("SDR preview · SDR developing failed"),
+    match (preview && wanted != RawMode::Preview, hdr) {
+        (true, true) if updating => Some("SDR preview · developing HDR…"),
+        (true, true) => Some("SDR preview · HDR developing failed"),
+        (true, false) if updating => Some("SDR preview · developing SDR…"),
+        (true, false) => Some("SDR preview · SDR developing failed"),
         _ if updating => Some("Previous version · updating RAW…"),
-        (_, false) if shown != wanted => Some("Previous version · updating failed"),
+        _ if shown != wanted && !preview => Some("Previous version · updating failed"),
         _ => None,
     }
 }
@@ -199,7 +199,8 @@ pub struct App {
     prefs: Settings,
     /// What the environment sets, for this run only.
     overrides: Overrides,
-    /// How RAWs are decoded now: follows `prefs` (not while a slider is dragged).
+    /// How RAWs are decoded now: follows `prefs` (not while a slider is dragged). What is shown of
+    /// that may be its SDR (see [`RawMode::decoded`]).
     raw_mode: RawMode,
     gallery: Gallery,
     /// Quarter turns clockwise the current image is shown rotated by (the file is untouched).
@@ -268,7 +269,7 @@ impl App {
             scale: None,
             center: Vec2::splat(0.5),
             probe,
-            raw_mode: prefs.raw_mode(),
+            raw_mode: prefs.raw_mode().decoded(RawMode::Preview),
             prefs,
             overrides,
             gallery: Gallery::new(&cc.egui_ctx),
@@ -416,7 +417,7 @@ impl App {
         if ctx.input(|i| i.pointer.any_down()) {
             return;
         }
-        let mode = self.prefs.raw_mode();
+        let mode = self.prefs.raw_mode().decoded(self.raw_mode);
         if mode != self.raw_mode {
             self.raw_mode = mode;
             // (the quick previews are the camera's, whatever the look)
@@ -694,8 +695,14 @@ impl App {
         Some(match img.kind {
             HdrKind::Sdr if img.raw_preview => "SDR preview",
             HdrKind::Sdr => "SDR",
+            _ if img.made_sdr(self.raws_as_sdr()) => "SDR",
             _ => "HDR",
         })
+    }
+
+    /// Show RAWs developed in HDR in SDR.
+    fn raws_as_sdr(&self) -> bool {
+        !self.prefs.raw_hdr
     }
 
     /// A menu entry for `a`: picked actions run after the frame's UI.
@@ -976,6 +983,7 @@ impl App {
                     frame: shown.map_or(0, |s| s.1),
                     zoom: shown.map(|s| s.2),
                     changed: self.rotation != 0,
+                    raws_as_sdr: self.raws_as_sdr(),
                 };
                 title::text(&self.prefs.title_tags, &status)
             }
@@ -1091,7 +1099,7 @@ impl App {
         self.shown = Some((img.clone(), frame, s));
         if img.format == "raw" {
             let failed = self.loader.error(self.index).is_some();
-            self.raw_status = raw_status(img.raw_mode, self.raw_mode, img.raw_preview, failed);
+            self.raw_status = raw_status(img.raw_mode, self.raw_mode, self.prefs.raw_hdr, img.raw_preview, failed);
         }
         self.view_status = Some((preview.is_none() && !(need_full && full.is_none()), false));
         if visible.width() > 0.0 && visible.height() > 0.0 {
@@ -1108,7 +1116,7 @@ impl App {
             let sampling = Sampling::new(self.prefs.enlarge, self.prefs.shrink, texels_per_px, exact);
             let sampling = if self.is_moving(ui.ctx(), s, view.size()) { sampling.moving() } else { sampling };
             if let Some(p) = &self.presenter {
-                let draw = Draw { key: id, image: &img, frame, uv, rotation: self.rotation, headroom: self.effective_headroom(), sampling, texels_per_px };
+                let draw = Draw { key: id, image: &img, frame, uv, rotation: self.rotation, headroom: self.effective_headroom(), sampling, texels_per_px, as_sdr: self.raws_as_sdr() };
                 p.paint(ui.painter(), visible, draw);
             }
         }
@@ -1187,10 +1195,10 @@ impl App {
                 img.source_height,
                 // (Radiance files are ".hdr": "HDR" here would read as the dynamic range)
                 if img.format == "hdr" { "Radiance".into() } else { img.format.to_uppercase() },
-                img.kind.label(),
+                if img.made_sdr(self.raws_as_sdr()) { "SDR (developed RAW)".into() } else { img.kind.label() },
                 img.gain.as_ref().map_or(String::new(), |g| format!(", shown at {:.0} %", 100.0 * gainmap::weight(&g.meta, self.effective_headroom())))
             ),
-            format!("peak {:.2}× SDR white   decoded {}×{} in {:.0} ms", img.peak, img.width, img.height, img.decode_ms),
+            format!("peak {:.2}× SDR white   decoded {}×{} in {:.0} ms", if img.made_sdr(self.raws_as_sdr()) { img.peak.min(1.0) } else { img.peak }, img.width, img.height, img.decode_ms),
             format!(
                 "zoom {:.0} %{}{}",
                 scale * 100.0,
@@ -1753,19 +1761,19 @@ mod tests {
     fn raw_status_tells_previews_from_developed() {
         let (hdr, sdr) = (RawMode::Hdr(RawLook::DEFAULT), RawMode::Sdr(RawLook::DEFAULT));
         let preview = RawMode::Preview;
-        assert_eq!(raw_status(preview, hdr, true, false), Some("SDR preview · developing HDR…"));
-        assert_eq!(raw_status(preview, sdr, true, false), Some("SDR preview · developing SDR…"));
+        assert_eq!(raw_status(preview, hdr, true, true, false), Some("SDR preview · developing HDR…"));
+        assert_eq!(raw_status(preview, hdr, false, true, false), Some("SDR preview · developing SDR…"));
         // the decoder fell back to the preview, or gave up
-        assert_eq!(raw_status(hdr, hdr, true, false), Some("SDR preview · HDR developing failed"));
-        assert_eq!(raw_status(preview, sdr, true, true), Some("SDR preview · SDR developing failed"));
+        assert_eq!(raw_status(hdr, hdr, true, true, false), Some("SDR preview · HDR developing failed"));
+        assert_eq!(raw_status(preview, sdr, false, true, true), Some("SDR preview · SDR developing failed"));
         // developed, or the preview as asked for
         for (mode, is_preview) in [(hdr, false), (sdr, false), (preview, true), (preview, false)] {
-            assert_eq!(raw_status(mode, mode, is_preview, false), None);
+            assert_eq!(raw_status(mode, mode, mode == hdr, is_preview, false), None);
         }
         // the settings changed
-        assert_eq!(raw_status(hdr, sdr, false, false), Some("Previous version · updating RAW…"));
-        assert_eq!(raw_status(hdr, preview, false, false), Some("Previous version · updating RAW…"));
-        assert_eq!(raw_status(hdr, sdr, false, true), Some("Previous version · updating failed"));
+        assert_eq!(raw_status(hdr, sdr, false, false, false), Some("Previous version · updating RAW…"));
+        assert_eq!(raw_status(hdr, preview, false, false, false), Some("Previous version · updating RAW…"));
+        assert_eq!(raw_status(hdr, sdr, false, false, true), Some("Previous version · updating failed"));
     }
 
     /// A PNG that takes a moment to convert.
@@ -1863,13 +1871,20 @@ mod tests {
     #[test]
     fn ui_raw_mode_follows_the_settings() {
         let mut ui = Ui::new(3.0);
-        assert_eq!(ui.app.raw_mode, RawMode::Sdr(RawLook::DEFAULT));
+        // Default's SDR is made of its HDR: switching decodes nothing
+        assert!(ui.app.raw_mode == RawMode::Hdr(RawLook::DEFAULT) && ui.app.raws_as_sdr());
         ui.key(K::R);
-        assert_eq!(ui.app.raw_mode, RawMode::Hdr(RawLook::DEFAULT));
+        assert!(ui.app.raw_mode == RawMode::Hdr(RawLook::DEFAULT) && !ui.app.raws_as_sdr());
         ui.key(K::C);
-        assert_eq!(ui.app.raw_mode, RawMode::Hdr(RawLook { cap_highlights: true, ..RawLook::DEFAULT }));
+        let capped = RawMode::Hdr(RawLook { cap_highlights: true, ..RawLook::DEFAULT });
+        assert_eq!(ui.app.raw_mode, capped);
         ui.key(K::R);
-        assert_eq!(ui.app.raw_mode, RawMode::Sdr(RawLook::DEFAULT), "capping is for HDR");
+        assert!(ui.app.raw_mode == capped && ui.app.raws_as_sdr());
+        ui.key(K::C);
+        assert_eq!(ui.app.raw_mode, capped, "capping makes no difference to SDR");
+        ui.key(K::R);
+        assert_eq!(ui.app.raw_mode, RawMode::Hdr(RawLook::DEFAULT), "but to HDR");
+        ui.key(K::R);
         ui.click("RAW");
         ui.click("Camera-like");
         assert!(matches!(ui.app.raw_mode, RawMode::Sdr(l) if !l.default_look));

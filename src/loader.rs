@@ -44,6 +44,8 @@ struct Job {
     path: PathBuf,
     target: DecodeTarget,
     epoch: u64,
+    /// The photo on screen's: keep a RAW's unpacked data.
+    keep: bool,
 }
 
 /// Work shared with the decode threads.
@@ -146,7 +148,8 @@ impl Loader {
             {
                 continue;
             }
-            sh.queue.push_back(Job { key: *key, path: path.clone(), target: target(key.level), epoch });
+            let keep = keys.first().is_some_and(|(first, _)| first.index == key.index);
+            sh.queue.push_back(Job { key: *key, path: path.clone(), target: target(key.level), epoch, keep });
         }
         if !sh.queue.is_empty() {
             cv.notify_all();
@@ -210,6 +213,7 @@ impl Loader {
         self.invalidate(|_, _| true);
         self.errors.clear();
         self.no_preview.clear();
+        decode::forget_kept();
     }
 
     /// Full-resolution images go as soon as they aren't wanted, previews once their image has
@@ -250,7 +254,7 @@ fn worker(shared: &(Mutex<Shared>, Condvar), tx: &Sender<Done>, ctx: &egui::Cont
         };
         let result = match job.key.level {
             Level::Preview => decode::decode_preview_file(&job.path, &job.target),
-            _ => decode::decode_file(&job.path, &job.target),
+            _ => decode::decode_file_keeping(&job.path, &job.target, job.keep),
         };
         if let Ok(img) = &result {
             log::debug!("decoded {} ({:?}) {}x{} in {:.0} ms", job.path.display(), job.key.level, img.width, img.height, img.decode_ms);

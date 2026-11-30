@@ -1,10 +1,14 @@
 //! Camera RAWs developed from their sensor data in HDR: scene-linear, with an optional look
 //! (exposure, a contrast curve, saturation, the DNG's own profile tables) on top.
 
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
+
 use lightcraft_color::REC2020;
 use lightcraft_raster::{Rgb32f, par_rows};
 use rayon::prelude::*;
-use lightcraft_raw::{Method, RawImage, color, highlight, profile::ProfileTables};
+use lightcraft_raw::{Method, RawData, RawImage, color, highlight, profile::ProfileTables};
 
 #[path = "adobe_coeff.rs"]
 mod adobe_coeff;
@@ -83,6 +87,17 @@ pub enum RawMode {
 }
 
 impl RawMode {
+    /// What to decode to show RAWs as `self` asks, when they are decoded as `now`: Default's SDR is
+    /// made of its HDR (see [`ToSdr`]), capped or not as that is.
+    pub fn decoded(self, now: RawMode) -> RawMode {
+        let RawMode::Sdr(look) = self else { return self };
+        match now {
+            _ if !look.default_look => self,
+            RawMode::Hdr(l) if RawLook { cap_highlights: false, ..l } == look => now,
+            _ => RawMode::Hdr(look),
+        }
+    }
+
     /// The mode for these settings, without what makes no difference to it: two modes that
     /// develop alike are equal.
     pub fn new(hdr: bool, develop_sdr: bool, look: RawLook) -> RawMode {
@@ -98,10 +113,12 @@ impl RawMode {
 
 /// A camera RAW as `target.raw` asks. One that can't be developed shows its embedded preview; a
 /// preview that is missing or too small for `target` is developed instead, within SDR white.
-pub(crate) fn decode(bytes: &[u8], target: &DecodeTarget) -> Result<Linear, String> {
+///
+/// `kept` is the file's, if its unpacked data is to be kept for the next time (see [`Kept`]).
+pub(crate) fn decode(bytes: &[u8], target: &DecodeTarget, kept: Option<&Stamp>) -> Result<Linear, String> {
     let developed = match &target.raw {
-        RawMode::Hdr(look) => Some(develop(bytes, target, look, false)),
-        RawMode::Sdr(look) => Some(develop(bytes, target, look, true)),
+        RawMode::Hdr(look) => Some(unpack(bytes, kept).and_then(|raw| develop_unpacked(raw, bytes, target, look, false))),
+        RawMode::Sdr(look) => Some(unpack(bytes, kept).and_then(|raw| develop_unpacked(raw, bytes, target, look, true))),
         RawMode::Preview => None,
     };
     if let Some(developed) = developed {
@@ -140,44 +157,110 @@ fn preview_too_small(bytes: &[u8], preview: (u32, u32), target: &DecodeTarget) -
 /// much smaller), clipped highlights handled, as-shot white balance, the camera's colour matrix to
 /// linear BT.2020, `look`, and scene-linear values kept above SDR white (`sdr`: rolled off to it).
 pub(crate) fn develop(bytes: &[u8], target: &DecodeTarget, look: &RawLook, sdr: bool) -> Result<Linear, String> {
-    let mut raw = lightcraft_raw::decode(bytes).map_err(|e| e.to_string())?;
+    develop_unpacked(unpack(bytes, None)?, bytes, target, look, sdr)
+}
+
+/// Which version of which file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stamp {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    pub fn new(path: &Path) -> Option<Stamp> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(Stamp { path: path.to_path_buf(), size: m.len(), modified: m.modified().ok() })
+    }
+}
+
+/// The unpacked sensor data of the RAW on screen: unpacking is slow (one thread, for most formats),
+/// and another look or the full size needs the same.
+static KEPT: Mutex<Option<(Stamp, Arc<RawImage>)>> = Mutex::new(None);
+
+/// The most sensor data to keep, bytes.
+const KEEP_MAX: usize = 160 << 20;
+
+/// Let go of the kept sensor data.
+pub fn forget_kept() {
+    *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+fn unpack(bytes: &[u8], kept: Option<&Stamp>) -> Result<RawImage, String> {
+    let slot = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(stamp) = kept {
+        let found = slot().as_ref().filter(|(s, _)| s == stamp).map(|(_, raw)| raw.clone());
+        if let Some(raw) = found {
+            return Ok((*raw).clone()); // (developing changes it; copying is quick)
+        }
+    }
+    let raw = lightcraft_raw::decode(bytes).map_err(|e| e.to_string())?;
+    if let Some(stamp) = kept {
+        let size = match &raw.data {
+            RawData::U16(v) => v.len() * 2,
+            RawData::F32(v) => v.len() * 4,
+        };
+        // the last one goes first: never two
+        *slot() = None;
+        if size <= KEEP_MAX {
+            *slot() = Some((stamp.clone(), Arc::new(raw.clone())));
+        }
+    }
+    Ok(raw)
+}
+
+/// `raw` is `bytes` unpacked.
+fn develop_unpacked(mut raw: RawImage, bytes: &[u8], target: &DecodeTarget, look: &RawLook, sdr: bool) -> Result<Linear, String> {
+    // where the sensor clips, in normalised units
+    let mut clip = CLIP;
+    let limit = linearity_limit(bytes).and_then(|limit| early_saturation(&raw, limit));
     fill_matrix(&mut raw, look.default_look);
     if look.default_look {
         raw.crop = without_aspect_crop(raw.crop, raw.active_area);
-        adjust_maximum(&mut raw);
+        match limit {
+            Some(limit) => raw.white.iter_mut().for_each(|w| *w = limit),
+            None => adjust_maximum(&mut raw),
+        }
+    } else if let Some(limit) = limit {
+        // (the camera's own pictures, which these looks are nearer to, keep the full range's
+        // brightness: only what is clipped is told by the limit)
+        let black = raw.black.mean();
+        clip *= (limit - black) / (raw.white_at(0) - black);
     }
     let orientation = raw.orientation.to_exif();
     let (dw, dh) = raw.info().developed_size();
     let (bw, bh) = stored_box(target, orientation);
     let k = (dw / bw.max(1) as usize).min(dh / bh.max(1) as usize);
-    let binned = if k >= 2 { raw.develop_binned_masked(k, CLIP).map_err(|e| e.to_string())? } else { None };
+    let binned = if k >= 2 { raw.develop_binned_masked(k, clip).map_err(|e| e.to_string())? } else { None };
     let white = color::as_shot_white_xy(&raw);
     let t = color::camera_transform(&raw, white);
     let rebuild = look.rebuild_highlights || look.default_look;
     let mut image = match binned {
         Some((mut img, mask)) if rebuild => {
-            highlight::reconstruct_masked(&mut img, t.wb, CLIP, [1.0; 3], &mask);
+            highlight::reconstruct_masked(&mut img, t.wb, clip, [1.0; 3], &mask);
             img
         }
         Some((img, _)) => img,
         None => {
             let mut img = raw.develop(Method::Ppg).map_err(|e| e.to_string())?;
             if rebuild {
-                highlight::reconstruct(&mut img, t.wb, CLIP);
+                highlight::reconstruct(&mut img, t.wb, clip);
             }
             img
         }
     };
     if !rebuild {
-        highlight::clip_neutral(&mut image, t.wb, CLIP);
+        highlight::clip_neutral(&mut image, t.wb, clip);
     }
     let to_srgb = hdr_tf::to_srgb_matrix(&REC2020);
     if look.default_look {
+        let mut to_sdr = None;
         libraw_tone(&mut image, &mat_mul(&to_srgb, &t.matrix.to_f32()), t.wb);
         if sdr {
             clip_white(&mut image);
         } else {
-            lift_highlights(&mut image, look.cap_highlights);
+            to_sdr = Some(ToSdr { lift: lift_highlights(&mut image, look.cap_highlights) });
         }
         return Ok(Linear {
             image,
@@ -189,6 +272,7 @@ pub(crate) fn develop(bytes: &[u8], target: &DecodeTarget, look: &RawLook, sdr: 
             source: (dw as u32, dh as u32),
             gain: None,
             raw_preview: false,
+            to_sdr,
             animation: None,
         });
     }
@@ -224,6 +308,7 @@ pub(crate) fn develop(bytes: &[u8], target: &DecodeTarget, look: &RawLook, sdr: 
         source: (dw as u32, dh as u32),
         gain: None,
         raw_preview: false,
+        to_sdr: None, // (its SDR is made before it is shrunk, which shows at strong colours)
         animation: None,
     })
 }
@@ -306,12 +391,26 @@ fn libraw_tone(image: &mut Rgb32f, m: &[[f32; 3]; 3], wb: [f32; 3]) {
             *p = hdr_tf::mat_apply(m, [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]]).map(|v| v.max(0.0));
         }
     });
-    let mut hist = vec![[0u32; 3]; BINS];
-    for p in &image.data {
-        for c in 0..3 {
-            hist[((p[c].min(1.0) * 65535.0) as usize >> 3).min(BINS - 1)][c] += 1;
-        }
-    }
+    let empty = || vec![[0u32; 3]; BINS];
+    let hist = image
+        .data
+        .par_chunks(1 << 16)
+        .fold(empty, |mut hist, px| {
+            for p in px {
+                for c in 0..3 {
+                    hist[((p[c].min(1.0) * 65535.0) as usize >> 3).min(BINS - 1)][c] += 1;
+                }
+            }
+            hist
+        })
+        .reduce(empty, |mut a, b| {
+            for (a, b) in a.iter_mut().zip(&b) {
+                for c in 0..3 {
+                    a[c] += b[c];
+                }
+            }
+            a
+        });
     let perc = image.data.len() as f64 * 0.01;
     let mut top = 32;
     #[allow(clippy::needless_range_loop)] // (`val` changes as each channel is walked)
@@ -330,10 +429,10 @@ fn libraw_tone(image: &mut Rgb32f, m: &[[f32; 3]; 3], wb: [f32; 3]) {
         top = top.max(val);
     }
     let white = (top * 8) as f32 / 65535.0;
-    let curve = Bt709Curve::dcraw();
+    let curve = ToneTable::new(&Bt709Curve::dcraw());
     par_rows(&mut image.data, w, |_, row| {
         for p in row {
-            *p = p.map(|v| srgb_decode(curve.encode(v / white)));
+            *p = p.map(|v| curve.apply(v / white));
         }
     });
 }
@@ -353,7 +452,8 @@ fn clip_white(image: &mut Rgb32f) {
 /// LibRaw clips it to; `cap`: only as much as this photo takes without large areas glaring
 /// ([`HighlightExpansion::for_image`]). The viewer eases the result into whatever headroom the
 /// display has.
-fn lift_highlights(image: &mut Rgb32f, cap: bool) {
+/// Returns the stops white was lifted by.
+fn lift_highlights(image: &mut Rgb32f, cap: bool) -> f32 {
     let w = image.width;
     let expand = if cap { HighlightExpansion::for_image(&image.data) } else { HighlightExpansion::new(1.0) };
     par_rows(&mut image.data, w, |_, row| {
@@ -368,6 +468,39 @@ fn lift_highlights(image: &mut Rgb32f, cap: bool) {
             }
         }
     });
+    expand.lift
+}
+
+/// How a RAW developed in HDR with the Default look becomes what developing it in SDR gives, by
+/// undoing [`lift_highlights`]: the shader does it, so that showing one instead of the other needs
+/// no decoding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToSdr {
+    /// The stops white was lifted by.
+    pub lift: f32,
+}
+
+impl ToSdr {
+    /// Linear sRGB `c` in SDR, as the shader makes it (which must be kept the same).
+    #[cfg(test)]
+    pub fn apply(self, c: [f32; 3]) -> [f32; 3] {
+        let c = c.map(|v| v.max(0.0));
+        let m = c[0].max(c[1]).max(c[2]);
+        if m <= HDR_KNEE {
+            return c;
+        }
+        let (lift, white, stops) = (self.lift, (1.0 / HDR_KNEE).log2(), (m / HDR_KNEE).log2());
+        // what LibRaw clips was made its clipped colour (its brightest channel 1), brighter
+        if stops >= white + lift {
+            return c.map(|v| v / m);
+        }
+        // the lift, turned round: where `white`·t + `lift`·t²(3 − 2t) is `stops` (Newton)
+        let mut t = stops / (white + lift);
+        for _ in 0..5 {
+            t -= (white * t + lift * t * t * (3.0 - 2.0 * t) - stops) / (white + 6.0 * lift * t * (1.0 - t));
+        }
+        c.map(|v| v * HDR_KNEE * (white * t).exp2() / m)
+    }
 }
 
 /// Where [`libraw_tone`] starts lifting above LibRaw's picture: middle grey
@@ -456,6 +589,55 @@ fn without_aspect_crop(crop: lightcraft_raw::Rect, active: lightcraft_raw::Rect)
     c
 }
 
+/// The level (black included) up to which a Panasonic RW2 says its samples are linear: the least of
+/// its `LinearityLimit` tags (0x000e to 0x0010), of its first directory.
+fn linearity_limit(bytes: &[u8]) -> Option<f32> {
+    let u16_at = |i: usize| Some(u16::from_le_bytes(*bytes.get(i..)?.first_chunk()?));
+    let u32_at = |i: usize| Some(u32::from_le_bytes(*bytes.get(i..)?.first_chunk()?));
+    if !bytes.starts_with(b"IIU\0") {
+        return None;
+    }
+    let dir = usize::try_from(u32_at(4)?).ok()?;
+    let mut least: Option<u16> = None;
+    for i in 0..usize::from(u16_at(dir)?) {
+        let entry = dir.checked_add(2 + 12 * i)?;
+        // (a SHORT is in its entry)
+        if (0x000e..=0x0010).contains(&u16_at(entry)?) && u16_at(entry + 2)? == 3 && u32_at(entry + 4)? == 1 {
+            let v = u16_at(entry + 8)?;
+            least = Some(least.map_or(v, |l| l.min(v)));
+        }
+    }
+    least.filter(|v| *v > 0).map(f32::from)
+}
+
+/// `limit` (see [`linearity_limit`]) if it is where `raw` saturates, well under its white level: as
+/// at extended low ISOs, where a blown sky would otherwise not count as clipped, and turn magenta
+/// (white balance lifts red and blue past the green). Some cameras record a limit far under their
+/// samples, so these must bear it out: some are past it (by noise, and the sensor's last, bent bit),
+/// but next to none (hot pixels) by half or more.
+fn early_saturation(raw: &RawImage, limit: f32) -> Option<f32> {
+    const FAR: f32 = 1.5;
+    const STRAYS: f64 = 1e-4;
+    let black = raw.black.mean();
+    let level = limit - black;
+    if raw.cpp != 1 || level <= 0.0 || level >= 0.95 * (raw.white_at(0) - black) {
+        return None;
+    }
+    let a = raw.active_area;
+    let far = black + FAR * level;
+    let (past, far) = (a.y..a.y + a.height)
+        .into_par_iter()
+        .map(|y| {
+            (a.x..a.x + a.width).map(|x| raw.data.get(y * raw.width + x)).fold((0usize, 0usize), |(p, f), v| (p + usize::from(v > limit), f + usize::from(v > far)))
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let strays = (STRAYS * (a.width * a.height) as f64) as usize;
+    (past > strays && far <= strays).then(|| {
+        log::debug!("saturates at {limit} of {}", raw.white_at(0));
+        limit
+    })
+}
+
 /// LibRaw's `adjust_maximum_thr` (0.75 by default): when the brightest sample, above black, is
 /// under the white level the file states but over 3/4 of it, that is where the sensor really
 /// saturates, and it becomes white. Otherwise a blown green stops short of white while white
@@ -512,6 +694,37 @@ impl Bt709Curve {
 
     fn encode(&self, r: f32) -> f32 {
         if r < self.knee { r * self.slope } else { r.powf(self.pwr) * (1.0 + self.offset) - self.offset }
+    }
+}
+
+/// [`Bt709Curve::encode`], then [`srgb_decode`], from a table: each takes a power, which is slow
+/// for every channel of every pixel. The table is over the square root (where the curve is nearly
+/// straight), up to [`ToneTable::MAX`]; what is brighter is worked out.
+struct ToneTable {
+    values: Vec<f32>,
+    curve: Bt709Curve,
+}
+
+impl ToneTable {
+    const STEPS: usize = 1 << 14;
+    const MAX: f32 = 4.0;
+    /// Table steps to one of the square root (whose largest is 2).
+    const SCALE: f32 = Self::STEPS as f32 / 2.0;
+
+    fn new(curve: &Bt709Curve) -> ToneTable {
+        let values = (0..=Self::STEPS + 1).map(|i| srgb_decode(curve.encode((i as f32 / Self::SCALE).powi(2)))).collect();
+        ToneTable { values, curve: Bt709Curve { ..*curve } }
+    }
+
+    #[inline]
+    fn apply(&self, v: f32) -> f32 {
+        if !(0.0..Self::MAX).contains(&v) {
+            return srgb_decode(self.curve.encode(v));
+        }
+        let x = v.sqrt() * Self::SCALE;
+        let i = (x as usize).min(Self::STEPS);
+        let (a, b) = (self.values[i], self.values[i + 1]);
+        a + (b - a) * (x - i as f32)
     }
 }
 
@@ -603,6 +816,21 @@ mod tests {
     }
 
     #[test]
+    fn tone_table_is_the_curve() {
+        let curve = Bt709Curve::dcraw();
+        let table = ToneTable::new(&curve);
+        let mut worst = 0f32;
+        for i in 0..=500_000 {
+            let v = i as f32 / 100_000.0; // past the table's end
+            let (got, want) = (table.apply(v), srgb_decode(curve.encode(v)));
+            worst = worst.max((got - want).abs() / want.max(1e-3));
+        }
+        assert!(worst < 2e-4, "{worst}"); // (a half float's step is 5e-4 to 1e-3)
+        assert_eq!(table.apply(0.0), 0.0);
+        assert!(table.apply(f32::NAN).is_nan());
+    }
+
+    #[test]
     fn adobe_matrices_found_as_libraw_names_them() {
         let first = |make, model| adobe_matrix(make, model).map(|m| (m.0[0][0] * 10000.0).round() as i32);
         assert_eq!(first("NIKON CORPORATION", "NIKON D610"), Some(8178));
@@ -676,6 +904,110 @@ mod tests {
     }
 
     #[test]
+    fn hdr_turns_back_into_sdr() {
+        let identity = lightcraft_color::Mat3::IDENTITY.to_f32();
+        let mut toned = Rgb32f::new(512, 2);
+        for (i, p) in toned.data.iter_mut().enumerate() {
+            let v = (i % 512) as f32 / 250.0; // well past the clip
+            *p = if i < 512 { [v, v * 0.7, v * 0.2] } else { [v * 0.1, v * 0.9, v] };
+        }
+        libraw_tone(&mut toned, &identity, [1.0; 3]);
+        // fully lifted, and held back by large bright areas
+        for cap in [false, true] {
+            let (mut sdr, mut hdr) = (toned.clone(), toned.clone());
+            clip_white(&mut sdr);
+            let lift = lift_highlights(&mut hdr, cap);
+            assert!(if cap { lift < 0.6 } else { lift == HDR_MAX_LIFT }, "{lift}");
+            for (h, s) in hdr.data.iter().zip(&sdr.data) {
+                let back = ToSdr { lift }.apply(*h);
+                assert!(back.iter().zip(s).all(|(a, b)| (a - b).abs() < 2e-5), "{h:?} gives {back:?} for {s:?} (lift {lift})");
+            }
+        }
+    }
+
+    #[test]
+    fn kept_data_is_for_one_version_of_one_file() {
+        let dir = std::env::temp_dir().join(format!("hdrview-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.nef"), dir.join("b.nef"));
+        std::fs::write(&a, "one").unwrap();
+        std::fs::write(&b, "one").unwrap();
+        let first = Stamp::new(&a).unwrap();
+        assert_eq!(Stamp::new(&a), Some(first.clone()));
+        assert_ne!(Stamp::new(&b), Some(first.clone()));
+        // another size; or the same, written later
+        std::fs::write(&a, "longer").unwrap();
+        assert_ne!(Stamp::new(&a), Some(first.clone()));
+        std::fs::write(&a, "two").unwrap();
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        assert_ne!(Stamp::new(&a), Some(first));
+        assert_eq!(Stamp::new(&dir.join("gone.nef")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An RW2's first directory, with `entries`: (tag, type, count, value).
+    fn rw2(entries: &[(u16, u16, u32, u16)]) -> Vec<u8> {
+        let mut b = b"IIU\0".to_vec();
+        b.extend(8u32.to_le_bytes());
+        b.extend((entries.len() as u16).to_le_bytes());
+        for (tag, kind, count, value) in entries {
+            b.extend(tag.to_le_bytes());
+            b.extend(kind.to_le_bytes());
+            b.extend(count.to_le_bytes());
+            b.extend(u32::from(*value).to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn linearity_limit_is_read_and_junk_is_not() {
+        let file = rw2(&[(0x0002, 3, 1, 9), (0x000e, 3, 1, 2111), (0x000f, 3, 1, 2100), (0x0010, 3, 1, 2120), (0x0017, 3, 1, 100)]);
+        assert_eq!(linearity_limit(&file), Some(2100.0));
+        assert_eq!(linearity_limit(&rw2(&[(0x0017, 3, 1, 100)])), None);
+        assert_eq!(linearity_limit(&rw2(&[(0x000e, 3, 1, 0), (0x000f, 4, 1, 50), (0x0010, 3, 2, 50)])), None);
+        for n in 0..file.len() {
+            linearity_limit(&file[..n]); // (cut short: no panic)
+        }
+        let mut far = file.clone();
+        far[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(linearity_limit(&far), None);
+        assert_eq!(linearity_limit(b"II*\0\x08\0\0\0"), None);
+    }
+
+    #[test]
+    fn limit_is_believed_only_where_samples_bear_it_out() {
+        let Ok(path) = std::env::var("HDRVIEW_RAW") else { return }; // (a RAW to borrow the structure of)
+        let mut raw = lightcraft_raw::decode(&std::fs::read(path).unwrap()).unwrap();
+        let (black, white) = (raw.black.mean(), raw.white_at(0));
+        let at = |share: f32| black + share * (white - black);
+        let n = raw.data.len();
+        let mut fill = |sky: f32, strays: usize| {
+            let v: Vec<u16> = (0..n).map(|i| if i < n / 2 { at(sky) } else { at(0.1) } as u16).collect();
+            let mut v = v;
+            let step = n / strays.max(1);
+            (0..strays).for_each(|i| v[i * step] = at(1.0) as u16);
+            raw.data = RawData::U16(v);
+            early_saturation(&raw, at(0.5)).is_some()
+        };
+        assert!(fill(0.62, 0) && fill(0.62, 20)); // a blown sky; with hot pixels
+        assert!(!fill(0.3, 0)); // nothing reaches the limit
+        assert!(!fill(0.95, 0)); // samples go on far past it: it is wrong
+    }
+
+    #[test]
+    fn default_look_needs_no_decoding_to_switch() {
+        let capped = RawLook { cap_highlights: true, ..RawLook::DEFAULT };
+        let (hdr, hdr_capped, sdr) = (RawMode::Hdr(RawLook::DEFAULT), RawMode::Hdr(capped), RawMode::new(false, true, capped));
+        assert_eq!((sdr.decoded(hdr), hdr.decoded(hdr)), (hdr, hdr));
+        assert_eq!(sdr.decoded(hdr_capped), hdr_capped);
+        assert_eq!((sdr.decoded(RawMode::Preview), sdr.decoded(RawMode::Hdr(RawLook::CAMERA))), (hdr, hdr));
+        // the others' SDR is developed
+        let camera = RawMode::Sdr(RawLook::CAMERA);
+        assert_eq!((camera.decoded(hdr), camera.decoded(RawMode::Hdr(RawLook::CAMERA))), (camera, camera));
+        assert_eq!(RawMode::Preview.decoded(hdr), RawMode::Preview);
+    }
+
+    #[test]
     fn raw_modes_that_develop_alike_are_equal() {
         let cap = |look| RawLook { cap_highlights: true, ..look };
         assert_eq!(RawMode::new(false, true, cap(RawLook::DEFAULT)), RawMode::Sdr(RawLook::DEFAULT));
@@ -709,6 +1041,217 @@ mod libraw_dump {
             let Ok(raw) = std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| lightcraft_raw::decode(&b).map_err(|e| e.to_string())) else { continue };
             let (a, c) = (raw.active_area, raw.crop);
             println!("AREA {path}\t{:?}\t{}x{}\t{}x{}+{}+{}", raw.format, a.width, a.height, c.width, c.height, c.x, c.y);
+        }
+    }
+
+    /// `HDRVIEW_RAW=<file>`: how the SDR made of the HDR image (by the shader) differs from
+    /// developing in SDR, in 8-bit steps of the sRGB-encoded channels.
+    #[test]
+    #[ignore]
+    fn sdr_difference() {
+        let Ok(path) = std::env::var("HDRVIEW_RAW") else { return };
+        let looks = [("default", RawLook::DEFAULT), ("capped", RawLook { cap_highlights: true, ..RawLook::DEFAULT })];
+        for (name, look) in looks {
+            for fit in [Some((2880, 1800)), None] {
+                let get = |raw| crate::decode::decode_file(std::path::Path::new(&path), &DecodeTarget { fit, max_side: 16384, raw }).unwrap();
+                let (hdr, sdr) = (get(RawMode::Hdr(look)), get(RawMode::Sdr(look)));
+                let to_sdr = hdr.to_sdr.unwrap();
+                let px = |img: &crate::decode::HdrImage, i: usize| [0, 1, 2].map(|c| half::f16::from_bits(img.rgba[i * 4 + c]).to_f32());
+                let n = (hdr.width * hdr.height) as usize;
+                let (mut over_1, mut over_4, mut most, mut sum) = (0usize, 0usize, 0f32, 0f64);
+                for i in 0..n {
+                    let (a, b) = (to_sdr.apply(px(&hdr, i)), px(&sdr, i).map(|v| v.clamp(0.0, 1.0)));
+                    let d = (0..3).map(|c| (srgb_encode(a[c].min(1.0)) - srgb_encode(b[c])).abs() * 255.0).fold(0.0, f32::max);
+                    sum += f64::from(d);
+                    most = most.max(d);
+                    over_1 += usize::from(d > 1.0);
+                    over_4 += usize::from(d > 4.0);
+                }
+                let share = |c: usize| c as f64 * 100.0 / n as f64;
+                println!("DIFF {name:<9}{} mean {:.4}  over 1 step: {:.4} %  over 4: {:.4} %  most {most:.1}  ({to_sdr:?})", if fit.is_some() { "fit " } else { "full" }, sum / n as f64, share(over_1), share(over_4));
+            }
+        }
+    }
+
+    /// `HDRVIEW_RAWS=<file>…` (newline-separated): how much of each, developed, is bright magenta
+    /// (red and blue at white, green well under), as sensor clipping that wasn't told makes it.
+    #[test]
+    #[ignore]
+    fn magenta() {
+        let Ok(list) = std::env::var("HDRVIEW_RAWS") else { return };
+        for path in list.lines() {
+            let name = Path::new(path).file_name().unwrap().to_string_lossy();
+            for (look_name, look) in [("default", RawLook::DEFAULT), ("camera", RawLook::CAMERA)] {
+                let t = DecodeTarget { fit: Some((1200, 800)), max_side: 16384, raw: RawMode::Sdr(look) };
+                let img = match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| develop(&b, &t, &look, true)) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        println!("MAGENTA {name} {look_name}: error {e}");
+                        continue;
+                    }
+                };
+                let n = img.image.data.len() as f64;
+                let share = |f: &dyn Fn(&[f32; 3]) -> bool| img.image.data.iter().filter(|p| f(p)).count() as f64 * 100.0 / n;
+                let magenta = share(&|p| p[0] > 0.8 && p[2] > 0.8 && p[1] < 0.8 * p[0].min(p[2]));
+                let white = share(&|p| p.iter().all(|v| *v > 0.9));
+                println!("MAGENTA {magenta:>7.3} %  white {white:>7.3} %  {look_name:<8}{name}");
+                if std::env::var_os("HDRVIEW_HDR_SKY").is_some() {
+                    let hdr = crate::decode::decode_file(Path::new(path), &DecodeTarget { raw: RawMode::Hdr(look), ..t }).unwrap();
+                    let px: Vec<[f32; 3]> = hdr.rgba.as_chunks::<4>().0.iter().map(|p| [0, 1, 2].map(|c| half::f16::from_bits(p[c]).to_f32())).filter(|p| p.iter().any(|v| *v > 1.0)).collect();
+                    let mean = [0, 1, 2].map(|c| px.iter().map(|p| f64::from(p[c])).sum::<f64>() / px.len().max(1) as f64);
+                    let tinted = px.iter().filter(|p| p[1] < 0.85 * p[0].min(p[2])).count() as f64 * 100.0 / px.len().max(1) as f64;
+                    println!("HDR {look_name:<8} above white: {:.2} %, mean R G B {mean:.3?}, magenta among them {tinted:.3} %  {name}", px.len() as f64 * 100.0 / (hdr.rgba.len() / 4) as f64);
+                }
+            }
+        }
+    }
+
+    /// `HDRVIEW_RAWS=<file>…` (newline-separated): each one's white level, and where its channels
+    /// saturate: their top samples, above black, as a share of the white level.
+    #[test]
+    #[ignore]
+    fn saturation_levels() {
+        let Ok(list) = std::env::var("HDRVIEW_RAWS") else { return };
+        for path in list.lines() {
+            let Ok(mut raw) = std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| lightcraft_raw::decode(&b).map_err(|e| e.to_string())) else { continue };
+            let name = Path::new(path).file_name().unwrap().to_string_lossy();
+            let stated = raw.white.clone();
+            let wb = color::camera_transform(&raw, color::as_shot_white_xy(&raw)).wb;
+            adjust_maximum(&mut raw);
+            println!("LEVELS {name}\n  {:?} {} bits cpp {}  white {stated:?} -> {:?}  black {:.1}  wb {wb:.3?}", raw.format, raw.bits, raw.cpp, raw.white, raw.black.mean());
+            let Some(cfa) = raw.cfa.clone().filter(|_| raw.cpp == 1) else { continue };
+            let a = raw.active_area;
+            let mut hist = vec![[0u32; 1 << 16]; 3];
+            for y in a.y..a.y + a.height {
+                for x in a.x..a.x + a.width {
+                    let c = cfa.color_at(x, y) as usize;
+                    if c < 3 {
+                        hist[c][(raw.data.get(y * raw.width + x) as usize).min(65535)] += 1;
+                    }
+                }
+            }
+            let range = raw.white[0] - raw.black.mean();
+            if std::env::var_os("HDRVIEW_BINS").is_some() {
+                for (c, h) in hist.iter().enumerate() {
+                    let total: u32 = h.iter().sum();
+                    let bins: Vec<String> = (0..20)
+                        .map(|i| {
+                            let edge = |i: usize| ((0.5 + i as f32 * 0.01) * range + raw.black.mean()) as usize;
+                            format!("{:.2}", h[edge(i)..edge(i + 1)].iter().sum::<u32>() as f64 * 100.0 / f64::from(total))
+                        })
+                        .collect();
+                    println!("  BINS {} % of samples in each 1 % from 0.50: {}", ["R", "G", "B"][c], bins.join(" "));
+                }
+            }
+            for (c, h) in hist.iter().enumerate() {
+                let total: u32 = h.iter().sum();
+                let max = h.iter().rposition(|n| *n > 0).unwrap_or(0);
+                let top = |share: f64| {
+                    let (mut left, mut v) = ((f64::from(total) * share) as i64, max);
+                    while v > 0 && left >= i64::from(h[v]) {
+                        left -= i64::from(h[v]);
+                        v -= 1;
+                    }
+                    v
+                };
+                let peak = (max / 2..=max).max_by_key(|v| h[*v]).unwrap_or(0);
+                let level = |v: usize| (v as f32 - raw.black.mean()) / range;
+                let at_clip = h.iter().enumerate().filter(|(v, _)| level(*v) >= CLIP).map(|(_, n)| n).sum::<u32>();
+                println!(
+                    "  {} max {max} ({:.4})  top 0.01 % {} ({:.4})  top 1 % {} ({:.4})  top 5 % ({:.4})  commonest bright {peak} ({:.4}): {:.2} %  counted as clipped {:.3} %",
+                    ["R", "G", "B"][c], level(max), top(1e-4), level(top(1e-4)), top(0.01), level(top(0.01)), level(top(0.05)), level(peak),
+                    f64::from(h[peak]) * 100.0 / f64::from(total), f64::from(at_clip) * 100.0 / f64::from(total)
+                );
+            }
+        }
+    }
+
+    /// `HDRVIEW_RAW=<file>`: decoding it again for the photo on screen (unpacked data kept), and the
+    /// steps of its preview.
+    #[test]
+    #[ignore]
+    fn again_and_preview() {
+        let Ok(path) = std::env::var("HDRVIEW_RAW").map(PathBuf::from) else { return };
+        let time = |what: &str, f: &mut dyn FnMut()| {
+            let mut t: Vec<f64> = (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            println!("AGAIN {what:<34} {:>6.0} ms (median of 5)", t[2]);
+        };
+        let fit = DecodeTarget { fit: Some((2880, 1800)), max_side: 16384, raw: RawMode::Hdr(RawLook::DEFAULT) };
+        let full = DecodeTarget { fit: None, ..fit };
+        let camera = DecodeTarget { raw: RawMode::Hdr(RawLook::CAMERA), ..fit };
+        for (name, t) in [("fit", fit), ("full", full), ("another look, fit", camera)] {
+            time(&format!("{name}: from the start"), &mut || drop(crate::decode::decode_file(&path, &t).unwrap()));
+            drop(crate::decode::decode_file_keeping(&path, &t, true).unwrap());
+            time(&format!("{name}: data kept"), &mut || drop(crate::decode::decode_file_keeping(&path, &t, true).unwrap()));
+        }
+        forget_kept();
+        let bytes = std::fs::read(&path).unwrap();
+        time("preview: find", &mut || drop(lightcraft_raw::embedded_preview(&bytes)));
+        let jpeg = lightcraft_raw::embedded_preview(&bytes).unwrap();
+        let preview = DecodeTarget { raw: RawMode::Preview, ..fit };
+        time("preview: decode", &mut || drop(crate::decode::from_codecs(&jpeg, &preview, HdrKind::Sdr).unwrap()));
+        time("preview: probe", &mut || drop(lightcraft_raw::probe_info(&bytes)));
+        let image = crate::decode::from_codecs(&jpeg, &preview, HdrKind::Sdr).unwrap().image;
+        println!("AGAIN preview decodes to {}x{}", image.width, image.height);
+        time("preview: shrink", &mut || drop(crate::decode::fit_to(image.clone(), None, &preview, 1)));
+        let image = Rgb32f::new(3016, 2016);
+        time("fit: shrink 3016 to 2693", &mut || drop(crate::decode::fit_to(image.clone(), None, &fit, 1)));
+        time("fit: copy 3016x2016", &mut || drop(image.clone()));
+    }
+
+    /// `HDRVIEW_RAW=<file>`: how long each step of developing it takes, at screen and full size.
+    #[test]
+    #[ignore]
+    fn stages() {
+        let Ok(path) = std::env::var("HDRVIEW_RAW") else { return };
+        let look = RawLook::DEFAULT;
+        for (name, fit) in [("fit", Some((2880, 1800))), ("full", None), ("fit", Some((2880, 1800))), ("full", None)] {
+            let t = std::cell::Cell::new(std::time::Instant::now());
+            let step = |what: &str| println!("{name:<5} {what:<12} {:>6.0} ms", t.replace(std::time::Instant::now()).elapsed().as_secs_f64() * 1000.0);
+            let target = DecodeTarget { fit, max_side: 16384, raw: RawMode::Hdr(look) };
+            let bytes = std::fs::read(&path).unwrap();
+            step("read");
+            let mut raw = lightcraft_raw::decode(&bytes).unwrap();
+            step("unpack");
+            fill_matrix(&mut raw, true);
+            raw.crop = without_aspect_crop(raw.crop, raw.active_area);
+            adjust_maximum(&mut raw);
+            step("levels");
+            let (dw, dh) = raw.info().developed_size();
+            let (bw, bh) = stored_box(&target, raw.orientation.to_exif());
+            let k = (dw / bw.max(1) as usize).min(dh / bh.max(1) as usize);
+            let tr = color::camera_transform(&raw, color::as_shot_white_xy(&raw));
+            let mut image = if k >= 2 {
+                let (mut img, mask) = raw.develop_binned_masked(k, CLIP).unwrap().unwrap();
+                step("bin");
+                highlight::reconstruct_masked(&mut img, tr.wb, CLIP, [1.0; 3], &mask);
+                img
+            } else {
+                let mut img = raw.develop(Method::Ppg).unwrap();
+                step("demosaic");
+                highlight::reconstruct(&mut img, tr.wb, CLIP);
+                img
+            };
+            step("highlights");
+            let m = mat_mul(&hdr_tf::to_srgb_matrix(&REC2020), &tr.matrix.to_f32());
+            println!("{name:<5} camera RGB is {}x{}, {} MB", image.width, image.height, (image.data.len() * 12) >> 20);
+            libraw_tone(&mut image, &m, tr.wb);
+            step("tone");
+            lift_highlights(&mut image, false);
+            step("lift");
+            let lin = Linear { image, alpha: None, to_srgb: lightcraft_color::Mat3::IDENTITY.to_f32(), orientation: raw.orientation.to_exif(), kind: HdrKind::Raw, format: "raw", source: (dw as u32, dh as u32), gain: None, raw_preview: false, to_sdr: None, animation: None };
+            let meta = crate::decode::FileMeta::read(std::path::Path::new(&path), &bytes);
+            step("details");
+            let img = crate::decode::finish(lin, &target);
+            step("finish");
+            println!("{name:<5} result {} MB ({:?})", img.bytes() >> 20, meta.rating);
         }
     }
 

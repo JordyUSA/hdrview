@@ -54,6 +54,7 @@ pub(crate) fn gif(bytes: &[u8], target: &DecodeTarget) -> Result<Option<Linear>,
         source,
         gain: None,
         raw_preview: false,
+        to_sdr: None,
         animation: Some(anim),
     }))
 }
@@ -118,7 +119,7 @@ mod tests {
     fn animated_gif_keeps_every_frame_and_its_timing() {
         let target = DecodeTarget { fit: None, max_side: 16384, raw: crate::decode::RawMode::Preview };
         let bytes = gif_bytes(&[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]], 50);
-        let img = super::super::decode_linear(&bytes, &target).unwrap();
+        let img = super::super::decode_linear(&bytes, &target, None).unwrap();
         let a = img.animation.expect("animated");
         assert_eq!(a.frames.len(), 3);
         assert_eq!(a.delays, [0.05; 3]);
@@ -126,14 +127,14 @@ mod tests {
         assert_eq!(&a.frames[2][..4], &[0, 0, 255, 255]);
         assert_eq!(img.image.data[0], [1.0, 0.0, 0.0]);
         // a single frame is a still
-        let still = super::super::decode_linear(&gif_bytes(&[[9, 9, 9, 255]], 0), &target).unwrap();
+        let still = super::super::decode_linear(&gif_bytes(&[[9, 9, 9, 255]], 0), &target, None).unwrap();
         assert!(still.animation.is_none());
     }
 
     #[test]
     fn instant_delays_play_at_browser_speed() {
         let target = DecodeTarget { fit: None, max_side: 16384, raw: crate::decode::RawMode::Preview };
-        let img = super::super::decode_linear(&gif_bytes(&[[0; 4], [255; 4]], 0), &target).unwrap();
+        let img = super::super::decode_linear(&gif_bytes(&[[0; 4], [255; 4]], 0), &target, None).unwrap();
         assert_eq!(img.animation.unwrap().delays, [SLOW_DELAY; 2]);
     }
 

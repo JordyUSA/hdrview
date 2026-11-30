@@ -10,7 +10,7 @@ mod other;
 mod png_hdr;
 mod raw;
 
-pub use raw::{RawLook, RawMode};
+pub use raw::{RawLook, RawMode, ToSdr, forget_kept};
 
 #[cfg(feature = "avif")]
 mod avif;
@@ -18,6 +18,7 @@ mod avif;
 use std::path::Path;
 use std::time::Instant;
 
+use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use lightcraft_codecs::gainmap::{GainImage, GainMapMeta};
 use lightcraft_codecs::{DecodeOptions, Format};
 use lightcraft_geom::Orientation;
@@ -86,6 +87,8 @@ pub struct HdrImage {
     pub raw_preview: bool,
     /// What it was decoded for (only matters to RAWs).
     pub raw_mode: RawMode,
+    /// How to show it in SDR instead (a RAW developed in HDR).
+    pub to_sdr: Option<ToSdr>,
     /// The frames of an animated image (frame 0 is also `rgba`).
     pub animation: Option<Animation>,
     /// Base primaries → sRGB, applied by the shader after the gain (identity otherwise).
@@ -148,6 +151,11 @@ impl HdrImage {
         (0..3).map(|c| (self.peak + m.base_offset[c]) * (m.max[c].max(m.min[c]) * w).exp2() - m.alternate_offset[c]).fold(0.0, f32::max)
     }
 
+    /// Whether showing it in SDR (if `sdr`) makes it so.
+    pub fn made_sdr(&self, sdr: bool) -> bool {
+        sdr && self.to_sdr.is_some()
+    }
+
     /// How far below `headroom` the highlight roll-off starts: 0 (no roll-off) for an SDR image
     /// or one that fits, else as much as the image goes over, up to a fifth of the headroom.
     /// Growing from 0, it doesn't make highlights jump as the headroom passes the image's peak.
@@ -169,6 +177,7 @@ impl HdrImage {
             gain: None,
             raw_preview: false,
             raw_mode: RawMode::Preview,
+            to_sdr: None,
             animation: None,
             to_srgb: lightcraft_color::Mat3::IDENTITY.to_f32(),
             kind,
@@ -238,16 +247,30 @@ pub(crate) struct Linear {
     pub gain: Option<(GainImage, GainMapMeta)>,
     /// A camera RAW's embedded preview, not its sensor data.
     pub raw_preview: bool,
+    /// How to show it in SDR instead (a RAW developed in HDR).
+    pub to_sdr: Option<ToSdr>,
     /// An animated image's frames, already fitted (no orientation).
     pub animation: Option<Animation>,
 }
 
 /// Read and decode `path`.
 pub fn decode_file(path: &Path, target: &DecodeTarget) -> Result<HdrImage, String> {
+    decode_file_keeping(path, target, false)
+}
+
+/// As [`decode_file`]; `keep`: if it is a camera RAW, keep its unpacked data (and no other's) to
+/// decode it again sooner.
+pub fn decode_file_keeping(path: &Path, target: &DecodeTarget, keep: bool) -> Result<HdrImage, String> {
     let t0 = Instant::now();
+    let stamp = if keep { raw::Stamp::new(path) } else { None };
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let lin = decode_linear(&bytes, target)?;
-    let file = FileMeta::read(path, &bytes);
+    // (the decoding stays on this thread: one that has just woken may be on a slower core, where
+    // unpacking a RAW, which takes one thread, would take much longer)
+    let (lin, file) = std::thread::scope(|s| {
+        let file = s.spawn(|| FileMeta::read(path, &bytes));
+        (decode_linear(&bytes, target, stamp.as_ref()), file.join().unwrap_or_default())
+    });
+    let lin = lin?;
     drop(bytes); // (can be 100+ MB; not needed for the finish)
     let mut img = finish(lin, target);
     img.file = file;
@@ -295,7 +318,7 @@ pub(crate) fn decode_full(bytes: &[u8], hdr: bool, look: &RawLook) -> Result<Lin
     let target = DecodeTarget { fit: None, max_side: u32::MAX, raw };
     match lightcraft_codecs::sniff(bytes) {
         Some(Format::RawTiffLike | Format::RawOther) => raw::develop(bytes, &target, look, !hdr),
-        _ => decode_linear(bytes, &target),
+        _ => decode_linear(bytes, &target, None),
     }
 }
 
@@ -310,7 +333,7 @@ pub fn roll_off(c: [f32; 3], headroom: f32, room: f32) -> [f32; 3] {
     c.map(|v| v * k)
 }
 
-fn decode_linear(bytes: &[u8], target: &DecodeTarget) -> Result<Linear, String> {
+fn decode_linear(bytes: &[u8], target: &DecodeTarget, kept: Option<&raw::Stamp>) -> Result<Linear, String> {
     match lightcraft_codecs::sniff(bytes) {
         Some(Format::Png) => match png_hdr::decode(bytes, target)? {
             Some(l) => Ok(l),
@@ -332,7 +355,7 @@ fn decode_linear(bytes: &[u8], target: &DecodeTarget) -> Result<Linear, String> 
         Some(Format::Avif) => avif::decode(bytes, target),
         #[cfg(not(feature = "avif"))]
         Some(Format::Avif) => Err("AVIF support is not built in (build with --features avif)".into()),
-        Some(Format::RawTiffLike | Format::RawOther) => raw::decode(bytes, target),
+        Some(Format::RawTiffLike | Format::RawOther) => raw::decode(bytes, target, kept),
         Some(Format::Gif) => match anim::gif(bytes, target)? {
             Some(l) => Ok(l),
             None => from_codecs(bytes, target, HdrKind::Sdr),
@@ -360,6 +383,7 @@ pub(crate) fn from_codecs(bytes: &[u8], target: &DecodeTarget, kind: HdrKind) ->
         source: (d.source_width, d.source_height),
         gain: None,
         raw_preview: false,
+        to_sdr: None,
         animation: None,
     })
 }
@@ -395,7 +419,7 @@ pub(crate) fn fit_to(img: Rgb32f, alpha: Option<Plane>, target: &DecodeTarget, o
 
 /// Shared finish: fit, orientation, primaries to sRGB, alpha over a checkerboard, half floats.
 fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
-    let Linear { image, alpha, to_srgb, orientation, kind, format, source, gain, animation, raw_preview } = lin;
+    let Linear { image, alpha, to_srgb, orientation, kind, format, source, gain, animation, raw_preview, to_sdr: raw_to_sdr } = lin;
     let (image, alpha) = fit_to(image, alpha, target, orientation);
     let o = Orientation::from_exif(orientation);
     let (image, alpha) = if orientation > 1 { (image.into_oriented(o), alpha.map(|a| a.into_oriented(o))) } else { (image, alpha) };
@@ -415,7 +439,8 @@ fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
         let src = image.row(y);
         let a = alpha.as_ref().map(|a| a.row(y));
         let mut peak = 0f32;
-        for (x, (out, p)) in row.as_chunks_mut::<4>().0.iter_mut().zip(src).enumerate() {
+        let mut line = vec![1f32; w * 4];
+        for (x, (out, p)) in line.as_chunks_mut::<4>().0.iter_mut().zip(src).enumerate() {
             let mut c = if identity { *p } else { hdr_tf::mat_apply(&to_srgb, *p) };
             if let Some(a) = a {
                 let av = a[x].clamp(0.0, 1.0);
@@ -425,10 +450,11 @@ fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
             for (o, v) in out.iter_mut().zip(c) {
                 let v = if v.is_finite() { v } else { 0.0 };
                 peak = peak.max(v);
-                *o = half::f16::from_f32(v).to_bits();
+                *o = v;
             }
-            out[3] = half::f16::ONE.to_bits();
         }
+        // (a whole row at once uses the processor's own conversion)
+        row.reinterpret_cast_mut::<half::f16>().convert_from_f32_slice(&line);
         if let Ok(mut p) = peaks_ptr.lock() {
             p[y] = peak;
         }
@@ -442,6 +468,7 @@ fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
         gain,
         raw_preview,
         raw_mode: target.raw,
+        to_sdr: raw_to_sdr,
         animation,
         to_srgb: shader_m,
         kind,
@@ -524,6 +551,7 @@ mod tests {
             source: (2, 1),
             gain: None,
             raw_preview: false,
+            to_sdr: None,
             animation: None,
         };
         let img = finish(lin, &DecodeTarget { fit: None, max_side: 16384, raw: RawMode::Preview });

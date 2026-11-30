@@ -95,6 +95,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Option<Linear>, String> {
         source: (w, h),
         gain: None,
         raw_preview: false,
+        to_sdr: None,
         animation: None,
     }))
 }

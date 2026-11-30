@@ -61,6 +61,9 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 
 **RAW**
 - HDR developing is off by default. RAWs are then developed in SDR, or shown as the camera preview if chosen in Settings. By default, a suitable preview stands in while either version develops. Messages say when a preview or older version is showing, or if developing fails.
+- In the Default look, switching between HDR and SDR doesn't develop the RAW again: the shader makes SDR from the HDR image. This must match SDR developing, so don't use it for other looks without measuring the difference (it visibly changed Camera-like). The converter still develops SDR directly.
+- Only the RAW on screen keeps its unpacked sensor data (up to 160 MB), so changing looks and zooming in are faster.
+- Some Panasonic cameras reach their limit early at extra-low ISOs. hdrview uses the limit recorded in the file only if the photo's data supports it; otherwise, blown skies can turn magenta. Thumbnails and camera previews can still look magenta.
 - Looks: Default, Accurate and Camera-like, in HDR and SDR. Only Accurate and Camera-like have sliders. Highlight capping is only for the Default look in HDR.
 
 **Behaviour to preserve**

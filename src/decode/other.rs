@@ -49,6 +49,7 @@ pub(crate) fn heif_hdr(bytes: &[u8], tf: Transfer, nclx: Nclx) -> Result<Linear,
         source: (d.width, d.height),
         gain: None,
         raw_preview: false,
+        to_sdr: None,
         animation: None,
     })
 }
@@ -120,6 +121,7 @@ pub(crate) fn exr(bytes: &[u8], _target: &DecodeTarget) -> Result<Linear, String
         source: (w as u32, h as u32),
         gain: None,
         raw_preview: false,
+        to_sdr: None,
         animation: None,
     })
 }
@@ -140,6 +142,7 @@ pub(crate) fn radiance(bytes: &[u8], _target: &DecodeTarget) -> Result<Linear, S
         source: (w as u32, h as u32),
         gain: None,
         raw_preview: false,
+        to_sdr: None,
         animation: None,
     })
 }
