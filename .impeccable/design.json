@@ -1,0 +1,448 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-30T10:47:16+00:00",
+  "title": "Design System: hdrview",
+  "extensions": {
+    "colorMeta": {
+      "selection-blue": {
+        "role": "primary",
+        "displayName": "Selection Blue",
+        "canonical": "#005c80",
+        "tonalRamp": [
+          "oklch(15.0% 0.048 234)",
+          "oklch(26.4% 0.073 234)",
+          "oklch(37.9% 0.088 234)",
+          "oklch(49.3% 0.093 234)",
+          "oklch(60.7% 0.089 234)",
+          "oklch(72.1% 0.075 234)",
+          "oklch(83.6% 0.051 234)",
+          "oklch(95.0% 0.018 234)"
+        ]
+      },
+      "selection-ice": {
+        "role": "primary",
+        "displayName": "Selection Ice",
+        "canonical": "#c0deff",
+        "tonalRamp": [
+          "oklch(15.0% 0.028 251)",
+          "oklch(26.4% 0.043 251)",
+          "oklch(37.9% 0.052 251)",
+          "oklch(49.3% 0.056 251)",
+          "oklch(60.7% 0.053 251)",
+          "oklch(72.1% 0.045 251)",
+          "oklch(83.6% 0.031 251)",
+          "oklch(95.0% 0.011 251)"
+        ]
+      },
+      "hdr-amber": {
+        "role": "secondary",
+        "displayName": "HDR Amber",
+        "canonical": "#ffc850",
+        "tonalRamp": [
+          "oklch(15.0% 0.075 84)",
+          "oklch(26.4% 0.114 84)",
+          "oklch(37.9% 0.138 84)",
+          "oklch(49.3% 0.147 84)",
+          "oklch(60.7% 0.140 84)",
+          "oklch(72.1% 0.118 84)",
+          "oklch(83.6% 0.081 84)",
+          "oklch(95.0% 0.028 84)"
+        ]
+      },
+      "ram-blue": {
+        "role": "tertiary",
+        "displayName": "RAM Blue",
+        "canonical": "#5aa0ff",
+        "tonalRamp": [
+          "oklch(15.0% 0.080 257)",
+          "oklch(26.4% 0.122 257)",
+          "oklch(37.9% 0.148 257)",
+          "oklch(49.3% 0.157 257)",
+          "oklch(60.7% 0.150 257)",
+          "oklch(72.1% 0.126 257)",
+          "oklch(83.6% 0.086 257)",
+          "oklch(95.0% 0.030 257)"
+        ]
+      },
+      "swap-orange": {
+        "role": "tertiary",
+        "displayName": "Swap Orange",
+        "canonical": "#ff9646",
+        "tonalRamp": [
+          "oklch(15.0% 0.080 55)",
+          "oklch(26.4% 0.122 55)",
+          "oklch(37.9% 0.147 55)",
+          "oklch(49.3% 0.156 55)",
+          "oklch(60.7% 0.149 55)",
+          "oklch(72.1% 0.126 55)",
+          "oklch(83.6% 0.086 55)",
+          "oklch(95.0% 0.030 55)"
+        ]
+      },
+      "photo-black": {
+        "role": "neutral",
+        "displayName": "Photo Black",
+        "canonical": "#000000",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "perf-ground": {
+        "role": "neutral",
+        "displayName": "Performance Ground",
+        "canonical": "#121212",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "graph-ground": {
+        "role": "neutral",
+        "displayName": "Graph Ground",
+        "canonical": "#141414",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "panel": {
+        "role": "neutral",
+        "displayName": "Panel Grey",
+        "canonical": "#1b1b1b",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "thumb-placeholder": {
+        "role": "neutral",
+        "displayName": "Placeholder Grey",
+        "canonical": "#282828",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "control": {
+        "role": "neutral",
+        "displayName": "Control Grey",
+        "canonical": "#3c3c3c",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "control-hover": {
+        "role": "neutral",
+        "displayName": "Control Hover",
+        "canonical": "#464646",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "control-active": {
+        "role": "neutral",
+        "displayName": "Control Active",
+        "canonical": "#373737",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "text": {
+        "role": "neutral",
+        "displayName": "Text",
+        "canonical": "#8c8c8c",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "text-status": {
+        "role": "neutral",
+        "displayName": "Status Grey",
+        "canonical": "#a0a0a0",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "text-control": {
+        "role": "neutral",
+        "displayName": "Text Control",
+        "canonical": "#b4b4b4",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "text-overlay": {
+        "role": "neutral",
+        "displayName": "Text Overlay",
+        "canonical": "#dcdcdc",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "text-hover": {
+        "role": "neutral",
+        "displayName": "Text Hover",
+        "canonical": "#f0f0f0",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      },
+      "text-strong": {
+        "role": "neutral",
+        "displayName": "White",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15.0% 0.000 0)",
+          "oklch(26.4% 0.000 0)",
+          "oklch(37.9% 0.000 0)",
+          "oklch(49.3% 0.000 0)",
+          "oklch(60.7% 0.000 0)",
+          "oklch(72.1% 0.000 0)",
+          "oklch(83.6% 0.000 0)",
+          "oklch(95.0% 0.000 0)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "The latest load time and current memory use in the performance panel."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Empty, loading and error messages; toolbar icons are the same size."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "The performance panel title."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Menus, controls, tables and most labels."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Gallery file names and graph labels."
+      },
+      "small": {
+        "displayName": "Small",
+        "purpose": "Hints in the HDR menu."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "Image info and the keys in the shortcuts window."
+      }
+    },
+    "shadows": [
+      {
+        "name": "window",
+        "value": "10px 20px 15px 0 rgba(0, 0, 0, 0.376)",
+        "purpose": "The keyboard shortcuts window (egui default)."
+      },
+      {
+        "name": "popup",
+        "value": "6px 10px 8px 0 rgba(0, 0, 0, 0.376)",
+        "purpose": "Menus and popups (egui default)."
+      }
+    ],
+    "motion": [
+      {
+        "name": "egui-animation-time",
+        "value": "0.2s",
+        "purpose": "egui's default animation time; the app defines no interface transitions."
+      }
+    ],
+    "breakpoints": []
+  },
+  "components": [
+    {
+      "name": "Button",
+      "kind": "button",
+      "refersTo": "button",
+      "description": "Standard egui button. HTML approximation of an egui widget, not app code.",
+      "html": "<button class=\"ds-btn\">Reset</button>",
+      "css": ".ds-btn { font-family: Ubuntu-Light, Ubuntu, sans-serif; font-size: 13px; background: #3c3c3c; color: #b4b4b4; border: 1px solid transparent; border-radius: 2px; padding: 1px 4px; } .ds-btn:hover { background: #464646; color: #f0f0f0; border-color: #969696; border-radius: 3px; } .ds-btn:focus-visible { outline: 1px solid #fff; } .ds-btn:active { background: #373737; color: #fff; border-color: #fff; border-radius: 2px; }"
+    },
+    {
+      "name": "Selected Toolbar Button",
+      "kind": "button",
+      "refersTo": "toolbar-button-selected",
+      "description": "Active toolbar command. HTML approximation of an egui widget, not app code.",
+      "html": "<button class=\"ds-tool\" title=\"Actual Size (100 %)  (1)\">1:1</button>",
+      "css": ".ds-tool { font-family: Ubuntu-Light, Ubuntu, sans-serif; font-size: 13px; font-size: 18px; min-width: 30px; min-height: 30px; background: #005c80; color: #c0deff; border: 1px solid transparent; border-radius: 2px; padding: 1px 4px; } .ds-tool:hover { border-color: #969696; border-radius: 3px; } .ds-tool:focus-visible { outline: 1px solid #fff; }"
+    },
+    {
+      "name": "Menu Bar",
+      "kind": "nav",
+      "refersTo": "panel",
+      "description": "Menus on the left; file position and HDR status on the right. HTML approximation of an egui widget, not app code.",
+      "html": "<nav class=\"ds-menu\"><button>File</button><button>View</button><button>Go</button><button>HDR</button><button>Help</button><span class=\"ds-menu-file\">photo.jpg  1/24</span><span class=\"ds-menu-photo\">Photo: SDR ·</span><span class=\"ds-menu-hdr\">Display: HDR 3.0×</span></nav>",
+      "css": ".ds-menu { font-family: Ubuntu-Light, Ubuntu, sans-serif; font-size: 13px; display: flex; gap: 8px; align-items: center; background: #1b1b1b; padding: 2px 8px; } .ds-menu button { font: inherit; color: #b4b4b4; background: transparent; border: 0; border-radius: 2px; padding: 0 2px; } .ds-menu button:hover { background: #464646; color: #f0f0f0; border-radius: 3px; } .ds-menu button:focus-visible { outline: 1px solid #fff; } .ds-menu-file { margin-left: auto; color: #a0a0a0; white-space: pre; } .ds-menu-photo { color: #a0a0a0; } .ds-menu-hdr { color: #ffc850; }"
+    },
+    {
+      "name": "Current Gallery Tile",
+      "kind": "custom",
+      "refersTo": "gallery-tile-current",
+      "description": "The current image in the gallery; the grey block stands in for a thumbnail. HTML approximation of an egui widget, not app code.",
+      "html": "<button class=\"ds-tile\" title=\"photo.jpg\"><span class=\"ds-tile-img\"></span><span class=\"ds-tile-name\">photo.jpg</span></button>",
+      "css": ".ds-tile { font-family: Ubuntu-Light, Ubuntu, sans-serif; font-size: 13px; font-size: 11px; width: 78px; height: 94px; box-sizing: border-box; background: #005c80; color: #c0deff; border: 0; border-radius: 4px; padding: 4px; } .ds-tile-img { display: block; width: 70px; height: 47px; margin: 11px 0 12px; background: #282828; } .ds-tile-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ds-tile:hover { background: #005c80; } .ds-tile:focus-visible { outline: 1px solid #fff; }"
+    },
+    {
+      "name": "Image Info",
+      "kind": "custom",
+      "refersTo": "info-overlay",
+      "description": "Optional image details shown over the photo. Sample values. HTML approximation of an egui widget, not app code.",
+      "html": "<pre class=\"ds-info\">photo.jpg  (1/24)\nzoom 100 %\ndisplay: HDR   headroom 3.00× (from display)</pre>",
+      "css": ".ds-info { font-family: Hack, monospace; font-size: 13px; margin: 0; display: inline-block; background: #121212; color: #dcdcdc; border-radius: 6px; padding: 8px; }"
+    },
+    {
+      "name": "Performance Figure",
+      "kind": "custom",
+      "refersTo": "performance-panel",
+      "description": "Large figure with RAM and swap labels. Dashes stand in for measurements. HTML approximation of an egui widget, not app code.",
+      "html": "<div class=\"ds-perf\"><div>Memory: RAM + swap (this process)</div><strong>— MB</strong><div><span class=\"ds-ram\">RAM</span> <span class=\"ds-swap\">swap</span></div></div>",
+      "css": ".ds-perf { font-family: Ubuntu-Light, Ubuntu, sans-serif; font-size: 13px; background: #121212; color: #b4b4b4; padding: 12px; } .ds-perf > div:first-child { color: #fff; } .ds-perf strong { font-size: 28px; font-weight: normal; color: #fff; } .ds-ram { color: #5aa0ff; } .ds-swap { color: #ff9646; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Dark Viewing Room",
+    "overview": "*The North Star, descriptive names, rule names and style wording are inferred from the code, not confirmed with the owner. Values come from the app source and egui commit `66c5afff`, pinned in `Cargo.lock`. Main states were checked in a virtual session without HDR headroom; real HDR output wasn't.*\n\nhdrview uses egui's stock dark theme, with a few values of its own. Neutral grey controls surround a black image area. The interface is compact and familiar, and most of it can be hidden. The toolbar and gallery follow ImageGlass.\n\nColour is mostly used for status, selection and data. The photo may be far brighter than the interface, so its appearance must not depend on the controls around it.\n\nThere's no separate theme file. Inherited values come from `egui::Visuals::dark()` and the default egui style. Custom values are set in `src/app.rs`, `src/gallery.rs` and `src/perf.rs`. Sizes written as `px` in this file are egui logical points, not physical pixels; this doesn't affect the photo's 1:1 pixel mapping.",
+    "keyCharacteristics": [
+      "Black image area with neutral dark controls",
+      "Compact egui widgets and small text",
+      "Colour mainly for status, selection and data",
+      "Panels that can be hidden and disappear in full screen",
+      "Technical readouts with explicit units"
+    ],
+    "rules": [
+      {
+        "name": "The Photo Is Not a Surface Rule",
+        "body": "Interface colours and effects never change the photo's pixels. Optional overlays may cover part of the image.",
+        "section": "colors"
+      },
+      {
+        "name": "The Amber Means HDR Rule",
+        "body": "Keep HDR Amber for HDR status, not general emphasis. Never use it for the display when there's no HDR headroom.",
+        "section": "colors"
+      },
+      {
+        "name": "The Opaque Overlay Rule",
+        "body": "Text over the photo needs an opaque background, because HDR highlights can shine through a translucent one.",
+        "section": "colors"
+      },
+      {
+        "name": "The Units Stay Attached Rule",
+        "body": "Show units or scale with measurements, such as `×`, `ms`, `MB`, `EV` and `%`.",
+        "section": "typography"
+      },
+      {
+        "name": "The Only Floating Things Cast Shadows Rule",
+        "body": "Use shadows for egui menus, popups and windows. Docked panels and custom overlays stay flat.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** keep the image area black and its surrounding controls neutral.",
+      "**Do** use egui's shared visuals for standard controls and colours before adding fixed values.",
+      "**Do** use Selection Blue for selected controls and the current gallery image.",
+      "**Do** keep tooltips with command names and shortcuts on symbol-only buttons.",
+      "**Do** show HDR or SDR as text as well as colour, with separate photo and display statuses.",
+      "**Do** put text over the photo on an opaque background.",
+      "**Do** check interface changes in the running app, on both HDR and SDR displays when they affect the image or overlays."
+    ],
+    "donts": [
+      "**Don't** put tints, gradients, rounded corners or shadows on the photo.",
+      "**Don't** use HDR Amber for general emphasis, or RAM Blue and Swap Orange outside memory data.",
+      "**Don't** add shadows to docked panels, gallery tiles, image info or the performance panel.",
+      "**Don't** crop gallery thumbnails to fill their tiles.",
+      "**Don't** treat the HTML/CSS previews in `.impeccable/design.json` as app code; they only approximate the egui interface."
+    ]
+  }
+}
