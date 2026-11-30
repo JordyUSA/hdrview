@@ -59,6 +59,13 @@ avif = ["dep:avif-parse", "dep:dav1d"]
 lto = "thin"
 codegen-units = 4
 
+# for installing (`cargo install --path . --locked --profile dist`) and releases: RAWs open a little
+# sooner (3-8 %) and the program is a fifth smaller, but a full build takes half as long again
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # decoders are unusably slow unoptimised, even in debug builds
 [profile.dev.package."*"]
 opt-level = 3

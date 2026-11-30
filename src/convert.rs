@@ -13,7 +13,7 @@ use lightcraft_codecs::{JxlColour, JxlOptions, NamedSpace, encode_jxl, gainmap, 
 use lightcraft_color::{SRGB, transfer};
 use lightcraft_geom::Orientation;
 use lightcraft_meta::Metadata;
-use lightcraft_raster::resample::{self, Filter};
+use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Image, Plane, Rgb32f};
 
 use crate::decode::{self, HdrKind, Linear, RawLook, hdr_tf};
@@ -342,7 +342,7 @@ impl Placement {
 fn shrink(image: Rgb32f, alpha: Option<Plane>, side: usize) -> (Rgb32f, Option<Plane>) {
     let peak = image.data.iter().flatten().copied().filter(|v| v.is_finite()).fold(0.0, f32::max);
     let Some(alpha) = alpha else {
-        let mut out = resample::fit(&image, side, side, Filter::Lanczos3);
+        let mut out = decode::shrink::fit(&image, side, side, Filter::Lanczos3);
         for p in &mut out.data {
             *p = p.map(|v| v.clamp(0.0, peak));
         }
@@ -354,7 +354,7 @@ fn shrink(image: Rgb32f, alpha: Option<Plane>, side: usize) -> (Rgb32f, Option<P
         *o = [p[0] * a, p[1] * a, p[2] * a, *a];
     }
     drop((image, alpha));
-    let both = resample::fit(&both, side, side, Filter::Lanczos3);
+    let both = decode::shrink::fit(&both, side, side, Filter::Lanczos3);
     let mut image = Rgb32f::new(both.width, both.height);
     let mut alpha = Plane::new(both.width, both.height);
     for (i, p) in both.data.iter().enumerate() {

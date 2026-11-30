@@ -9,6 +9,7 @@ mod nclx;
 mod other;
 mod png_hdr;
 mod raw;
+pub mod shrink;
 
 pub use raw::{RawLook, RawMode, ToSdr, forget_kept};
 
@@ -22,7 +23,7 @@ use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use lightcraft_codecs::gainmap::{GainImage, GainMapMeta};
 use lightcraft_codecs::{DecodeOptions, Format};
 use lightcraft_geom::Orientation;
-use lightcraft_raster::resample::{self, Filter};
+use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Image, Plane, Rgb32f, par_rows};
 
 /// What kind of dynamic range an image has, as shown in the info overlay.
@@ -412,8 +413,8 @@ pub(crate) fn fit_to(img: Rgb32f, alpha: Option<Plane>, target: &DecodeTarget, o
     let s = (f64::from(bw) / img.width as f64).min(f64::from(bh) / img.height as f64);
     // box is exact for ≥ 2× reductions and much faster; Mitchell for gentle ones
     let filter = if s <= 0.5 { Filter::Box } else { Filter::Mitchell };
-    let out = resample::fit(&img, bw as usize, bh as usize, filter);
-    let alpha = alpha.map(|a| resample::fit(&a, bw as usize, bh as usize, filter));
+    let out = shrink::fit(&img, bw as usize, bh as usize, filter);
+    let alpha = alpha.map(|a| shrink::fit(&a, bw as usize, bh as usize, filter));
     (out, alpha)
 }
 
