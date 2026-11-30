@@ -1,4 +1,4 @@
-//! The gallery, as ImageGlass shows it: the folder's thumbnails in a strip along the bottom, the
+//! The gallery: the folder's thumbnails in a strip along the bottom, the
 //! current one highlighted and kept in view; a click opens one. Thumbnails are made on their own
 //! thread (a RAW's embedded preview, other files decoded at thumbnail size) and kept up to a
 //! memory budget, the ones farthest from the current image going first.
@@ -13,7 +13,7 @@ use egui::{Align, Color32, Rect, Sense, Vec2};
 
 use crate::decode::{self, DecodeTarget, HdrImage};
 
-/// Thumbnail memory (ImageGlass's `GalleryCacheSizeInMb` default is 100).
+/// Thumbnail memory.
 const BUDGET: usize = 100 << 20;
 /// Padding around a tile's picture, and the gap below for its name.
 const PAD: f32 = 4.0;
@@ -241,7 +241,7 @@ fn worker(shared: &(Mutex<Shared>, Condvar), tx: &Sender<Done>, epoch: &AtomicU6
 
 /// `path` fitted within `side`² as sRGB (a RAW's embedded preview; HDR rolled off to white).
 fn thumbnail(path: &Path, side: u32) -> Result<egui::ColorImage, String> {
-    let target = DecodeTarget { fit: Some((side, side)), max_side: 4096, raw_hdr: None };
+    let target = DecodeTarget { fit: Some((side, side)), max_side: 4096, raw: decode::RawMode::Preview };
     let img = decode::decode_file(path, &target)?;
     log::debug!("thumbnail {} {}x{} in {:.0} ms", path.display(), img.width, img.height, img.decode_ms);
     Ok(to_srgb8(&img))
@@ -256,7 +256,6 @@ fn to_srgb8(img: &HdrImage) -> egui::ColorImage {
     }
     let m = img.to_srgb;
     let room = img.roll_off_room(1.0);
-    let knee = 1.0 - room;
     let encode = |v: f32| {
         let v = v.clamp(0.0, 1.0);
         let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
@@ -271,9 +270,7 @@ fn to_srgb8(img: &HdrImage) -> egui::ColorImage {
             let c = [0, 1, 2].map(|i| half::f16::from_bits(p[i]).to_f32());
             let c = decode::hdr_tf::mat_apply(&m, c).map(|v| v.max(0.0));
             // as the shader does for an SDR display: ease highlights that don't fit into white, hue kept
-            let peak = c[0].max(c[1]).max(c[2]);
-            let k = if room > 0.0 && peak > knee { (knee + room * (1.0 - (-(peak - knee) / room).exp())) / peak } else { 1.0 };
-            let [r, g, b] = c.map(|v| encode(v * k));
+            let [r, g, b] = decode::roll_off(c, 1.0, room).map(encode);
             [r, g, b, 255]
         })
         .collect();

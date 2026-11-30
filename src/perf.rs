@@ -1,7 +1,6 @@
 //! The performance panel, over the bottom half of the window: how long each image took to load
 //! completely (from when it was asked for until it is on screen in full quality, a RAW developed),
-//! and the process's memory (resident RAM and swap, from `/proc/self/status`). ImageGlass's build
-//! here has the same panel, measured the same way, so the two can be compared side by side.
+//! and the process's memory (resident RAM and swap, from `/proc/self/status`).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -59,9 +58,6 @@ struct Pending {
 }
 
 pub struct Perf {
-    /// Decode neighbours ahead and keep visited images (off: every image is loaded from scratch;
-    /// `HDRVIEW_LOAD_AHEAD=0` starts with it off).
-    pub load_ahead: bool,
     pending: Option<Pending>,
     loads: VecDeque<Load>,
     /// Images left before they had loaded completely.
@@ -71,7 +67,7 @@ pub struct Perf {
 
 impl Perf {
     pub fn new() -> Perf {
-        Perf { load_ahead: std::env::var("HDRVIEW_LOAD_AHEAD").map_or(true, |v| v != "0"), pending: None, loads: VecDeque::new(), skipped: 0, mem: VecDeque::new() }
+        Perf { pending: None, loads: VecDeque::new(), skipped: 0, mem: VecDeque::new() }
     }
 
     /// The image asked for now (call whenever it may have changed): a different one starts the clock.
@@ -117,7 +113,7 @@ impl Perf {
 
     /// Sample the memory (when due) and draw the panel over the bottom half of `screen`;
     /// returns whether it stays open.
-    pub fn ui(&mut self, ctx: &egui::Context, screen: Rect, app: &str) -> bool {
+    pub fn ui(&mut self, ctx: &egui::Context, screen: Rect, app: &str, load_ahead: &mut bool) -> bool {
         let now = Instant::now();
         if self.mem.front().is_none_or(|(t, _)| now.duration_since(*t) >= SAMPLE) {
             self.mem.push_front((now, Mem::read()));
@@ -147,7 +143,7 @@ impl Perf {
                         if ui.button("Reset").clicked() {
                             self.reset();
                         }
-                        ui.checkbox(&mut self.load_ahead, "Load ahead")
+                        ui.checkbox(load_ahead, "Load ahead")
                             .on_hover_text("Decode the neighbouring images ahead and keep visited ones; off, every image loads from scratch");
                     });
                 });
@@ -264,7 +260,7 @@ fn ms_text(ms: f64) -> String {
     if ms >= 10_000.0 { format!("{:.1} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
 }
 
-/// Bytes as MB (MiB, as `/proc` and ImageGlass count), or GB from 1 GiB.
+/// Bytes as MB (MiB, as `/proc` counts), or GB from 1 GiB.
 fn mb(bytes: u64) -> String {
     let m = bytes as f64 / (1024.0 * 1024.0);
     if m >= 1024.0 { format!("{:.2} GB", m / 1024.0) } else { format!("{m:.0} MB") }

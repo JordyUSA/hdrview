@@ -2,7 +2,7 @@
 name = "hdrview"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "Fast image viewer that shows HDR photos in HDR (scRGB surface), with JPEG gain maps"
 
@@ -20,6 +20,12 @@ lightcraft-raster = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a
 lightcraft-raw = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975" }
 lightcraft-meta = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8bd901c4c677cff852c5236e119249ee6a975" }
 
+# writing converted files: never over another, never half of one (its README names a v0.1.0 tag that
+# doesn't exist)
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "2680a3b3fe464c7afa3d260b33a828fa94e12f6d" }
+
+# HDR JPEG XL (the version lightcraft-codecs uses)
+jxl-oxide = { version = "0.12", default-features = false }
 png = "0.18"
 exr = "1"
 image = { version = "0.25", default-features = false, features = ["hdr", "gif"] }

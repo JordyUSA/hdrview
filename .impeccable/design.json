@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-11-30T11:28:03+00:00",
+  "generatedAt": "2026-11-30T12:44:15+00:00",
   "title": "Design System: hdrview",
   "extensions": {
     "colorMeta": {
@@ -309,11 +309,7 @@
       },
       "label": {
         "displayName": "Label",
-        "purpose": "Gallery file names and graph labels."
-      },
-      "small": {
-        "displayName": "Small",
-        "purpose": "Hints in the HDR menu."
+        "purpose": "Gallery file names, graph labels and notes in Settings and Convert."
       },
       "mono": {
         "displayName": "Mono",
@@ -393,7 +389,7 @@
   ],
   "narrative": {
     "northStar": "The Dark Viewing Room",
-    "overview": "*The North Star, descriptive names, rule names and style wording are inferred from the code, not confirmed with the owner. Values come from the app source and egui commit `66c5afff`, pinned in `Cargo.lock`. Main states were checked in a virtual session without HDR headroom; real HDR output wasn't.*\n\nhdrview uses egui's stock dark theme, with a few values of its own. Neutral grey controls surround a black image area. The interface is compact and familiar, and most of it can be hidden. The toolbar and gallery follow ImageGlass.\n\nColour is mostly used for status, selection and data. The photo may be far brighter than the interface, so its appearance must not depend on the controls around it.\n\nThere's no separate theme file. Inherited values come from `egui::Visuals::dark()` and the default egui style. Custom values are set in `src/app.rs`, `src/gallery.rs` and `src/perf.rs`. Sizes written as `px` in this file are egui logical points, not physical pixels; this doesn't affect the photo's 1:1 pixel mapping.",
+    "overview": "*The North Star, descriptive names, rule names and style wording are inferred from the code, not confirmed with the owner. Values come from the app source and egui commit `66c5afff`, pinned in `Cargo.lock`. Main states were checked in a virtual session without HDR headroom; real HDR output wasn't.*\n\nhdrview uses egui's stock dark theme, with a few values of its own. Neutral grey controls surround a black image area. The interface is compact and familiar, and most of it can be hidden. The toolbar and gallery use familiar image viewer patterns.\n\nColour is mostly used for status, selection and data. The photo may be far brighter than the interface, so its appearance must not depend on the controls around it.\n\nThere's no separate theme file. Inherited values come from `egui::Visuals::dark()` and the default egui style. Custom values are set in `src/app.rs`, `src/gallery.rs` and `src/perf.rs`. Sizes written as `px` in this file are egui logical points, not physical pixels; this doesn't affect the photo's 1:1 pixel mapping.",
     "keyCharacteristics": [
       "Black image area with neutral dark controls",
       "Compact egui widgets and small text",
@@ -429,7 +425,7 @@
       }
     ],
     "dos": [
-      "**Do** keep the image area black and its surrounding controls neutral.",
+      "**Do** keep the image area black or neutral grey, and its surrounding controls neutral.",
       "**Do** use egui's shared visuals for standard controls and colours before adding fixed values.",
       "**Do** use Selection Blue for selected controls and the current gallery image.",
       "**Do** keep tooltips with command names and shortcuts on symbol-only buttons.",

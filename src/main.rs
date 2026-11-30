@@ -1,11 +1,13 @@
 //! hdrview: a fast image viewer that shows HDR photos in HDR.
 
 mod app;
+mod convert;
 mod decode;
 mod files;
 mod gallery;
 mod headroom;
 mod icons;
+mod keys;
 mod loader;
 mod perf;
 mod present;
@@ -25,15 +27,16 @@ fn main() -> ExitCode {
     }
     let start = args.into_iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
 
+    let settings = settings::Settings::load();
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_title("hdrview").with_app_id("hdrview").with_inner_size([1400.0, 900.0]).with_maximized(true),
+        viewport: egui::ViewportBuilder::default().with_title("hdrview").with_app_id("hdrview").with_inner_size([1400.0, 900.0]).with_maximized(settings.start_maximized),
         ..Default::default()
     };
     // an scRGB (Rgba16Float) surface when the system offers one; winit's default backend is
     // native Wayland, which HDR needs (X11/XWayland windows never get an HDR surface)
     options.wgpu_options.surface.prefer_hdr = std::env::var("HDRVIEW_HDR").as_deref() != Ok("0");
-    match eframe::run_native("hdrview", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start))))) {
+    match eframe::run_native("hdrview", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start, settings))))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("hdrview: {e}");
@@ -42,11 +45,12 @@ fn main() -> ExitCode {
     }
 }
 
-/// `--check [--fit-only] [--raw-hdr] <file|dir>…`: decode headlessly at screen size (and full size), report
+/// `--check [--fit-only] [--raw-hdr | --raw-sdr] <file|dir>…`: decode headlessly at screen size (and full size), report
 /// kind and timings.
 fn check(args: &[String]) -> ExitCode {
     let fit_only = args.iter().any(|a| a == "--fit-only");
-    let raw_hdr = args.iter().any(|a| a == "--raw-hdr").then(decode::RawLook::default);
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let raw = decode::RawMode::new(flag("--raw-hdr"), flag("--raw-sdr"), decode::RawLook::default());
     let mut paths: Vec<PathBuf> = Vec::new();
     for a in args.iter().filter(|a| !a.starts_with("--")) {
         let p = PathBuf::from(a);
@@ -59,7 +63,7 @@ fn check(args: &[String]) -> ExitCode {
     let mut failed = 0;
     for p in &paths {
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let fit = DecodeTarget { fit: Some((2880, 1800)), max_side: 16384, raw_hdr };
+        let fit = DecodeTarget { fit: Some((2880, 1800)), max_side: 16384, raw };
         let full = DecodeTarget { fit: None, ..fit };
         let full_res = if fit_only { decode::decode_file(p, &fit) } else { decode::decode_file(p, &full) };
         match (decode::decode_file(p, &fit), full_res) {

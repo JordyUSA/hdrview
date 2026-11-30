@@ -1,5 +1,4 @@
-//! The window title: the image's info as ImageGlass shows it, a chosen list of tags joined by
-//! `  ︱  ` (same tag names, order and formats, so an ImageGlass `ImageInfoTags` list carries over).
+//! The window title: the image's info, a chosen list of tags joined by `  ︱  `.
 
 use std::path::Path;
 use std::time::SystemTime;
@@ -43,7 +42,7 @@ impl Tag {
         Tag::AppName,
     ];
 
-    /// ImageGlass's default `ImageInfoTags`.
+    /// What the title shows unless changed.
     pub const DEFAULT: [Tag; 11] = [
         Tag::Name,
         Tag::ListCount,
@@ -58,7 +57,7 @@ impl Tag {
         Tag::AppName,
     ];
 
-    /// The name in the settings file (ImageGlass's).
+    /// The name in the settings file.
     pub fn key(self) -> &'static str {
         match self {
             Tag::Name => "Name",
@@ -128,7 +127,7 @@ pub struct Status<'a> {
     pub frame: usize,
     /// Screen pixels per image pixel.
     pub zoom: Option<f32>,
-    /// Shown rotated (the file itself is untouched): marked `*` as ImageGlass does.
+    /// Shown rotated (the file itself is untouched): marked `*`.
     pub changed: bool,
 }
 
@@ -192,7 +191,7 @@ fn group(n: f32, decimals: usize) -> String {
     out
 }
 
-/// ImageGlass's `FormatSize`: divided by 1024 while larger, rounded to 2 decimals (`22.81 MB`).
+/// A file size: divided by 1024 while larger, rounded to 2 decimals (`22.81 MB`).
 fn size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["bytes", "KB", "MB", "GB", "TB", "PB"];
     let mut v = bytes as f64;
@@ -205,7 +204,7 @@ fn size(bytes: u64) -> String {
     format!("{} {}", n.trim_end_matches('0').trim_end_matches('.'), UNITS[i])
 }
 
-/// ImageGlass's star text: one ⭐ per star, the rest as ` ✰`.
+/// A star rating: one ⭐ per star, the rest as ` ✰`.
 fn stars(n: usize) -> String {
     let n = n.min(5);
     "⭐".repeat(n) + &" ✰".repeat(5 - n)
@@ -259,7 +258,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_like_imageglass() {
+    fn formats_numbers_sizes_and_stars() {
         assert_eq!(size(512), "512 bytes");
         assert_eq!(size(23_915_008), "22.81 MB");
         assert_eq!(size(2048), "2 KB");

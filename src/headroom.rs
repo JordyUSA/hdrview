@@ -56,9 +56,11 @@ impl Limits {
         }
     }
 
-    /// The manual limit, when the display's is lower and used instead.
+    /// The manual limit, when the display's is lower and used instead (not for a difference too
+    /// small to show).
     pub fn over(self) -> Option<f32> {
-        self.manual.filter(|m| self.reported.is_some_and(|r| *m > r))
+        let tenths = |v: f32| (v * 10.0).round();
+        self.manual.filter(|m| self.reported.is_some_and(|r| *m > r && tenths(*m) > tenths(r)))
     }
 
     /// The most the manual limit can be set to now.
@@ -263,6 +265,8 @@ mod tests {
         assert_eq!(l(Some(6.0), None).value(), 6.0);
         assert_eq!(l(None, None).value(), ASSUMED);
         assert_eq!(l(Some(4.0), Some(3.0)).source(), "display limit; manual 4.00×");
+        // (3.0× and 3.0×: nothing to tell, but still no more than the display)
+        assert_eq!((l(Some(3.04), Some(3.0349)).value(), l(Some(3.04), Some(3.0349)).over()), (3.0349, None));
     }
 
     #[test]

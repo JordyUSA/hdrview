@@ -17,7 +17,7 @@ egui comes from the `JordyUSA/egui` fork, for the HDR surface and HDR metadata. 
 *Inferred from the code and commit history; not confirmed by interview.*
 
 - **Primary:** someone on a Linux desktop with an HDR display, looking through folders of photos (HDR exports, gain map JPEGs, camera RAWs). They want to see each photo's real highlights and move quickly to the next one.
-- **Familiar with ImageGlass:** the toolbar, gallery and title info follow ImageGlass, title tag names carry over from its settings, and one RAW look matches its output.
+- **Used to desktop image viewers:** the toolbar, gallery and detailed title bar follow familiar patterns.
 - **Comfortable with technical detail:** the interface shows headroom, peak brightness, decode times and memory. Whether less technical users are also an audience is undecided.
 
 ## Product Purpose
@@ -28,7 +28,7 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 
 - Highlights follow the display live. On compositors that report it through `wp_color_manager_v1`, hdrview reads the display's headroom (peak ÷ SDR white) and adjusts as it changes, for example with KWin's SDR brightness slider.
 - Gain maps are applied on the GPU at the current headroom, so a brightness change doesn't decode the image again.
-- Camera RAWs can be developed in HDR from sensor data. The ImageGlass look keeps that viewer's colours and brightness while lifting the highlights it would clip.
+- Camera RAWs can be developed from sensor data in HDR or SDR. The Default look uses LibRaw's standard colours and brightness. In HDR, it keeps highlights brighter that LibRaw would clip.
 
 ## Operating Context
 
@@ -36,16 +36,22 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 - The window starts maximized. Full screen hides the menu bar, toolbar and gallery.
 - HDR needs native Wayland; X11/XWayland windows don't get an HDR surface. KWin has had the most specific work, including HDR metadata for KWin 6.8.
 - Without an HDR surface, HDR images are fitted to SDR. If the display's headroom isn't reported, 4× is assumed. The menu bar shows photo and display status separately, labels manual and assumed headroom, and shows when there's no HDR headroom. A manual limit never goes above the display's reported headroom, because that can make the compositor darken the whole window. With several displays, hdrview uses the highest reported value because it can't tell which display it's on. An SDR display connected alongside an HDR one can therefore still look darker.
-- The performance panel is measured like the one in a matching ImageGlass build, for side-by-side comparison.
+- The performance panel shows load times and memory use.
 - `--check` decodes files without opening a window and reports image type and timings. `HDRVIEW_*` environment variables override some behaviour at startup.
 
 ## Capabilities and Constraints
 
 **Viewing**
-- Zoom at the cursor, pan, fit, 100 %, quarter-turn rotation, full screen, slideshow (4 s by default), and animated GIF playback.
+- Zoom at the cursor, pan, fit, 100 %, quarter-turn rotation, full screen, slideshow (4 s by default), and animated GIF playback. Options control folder looping, kept zoom, what the wheel does, scaling filters and keyboard shortcuts.
 - Optional menu bar, toolbar, thumbnail gallery, info overlay and performance panel, plus a keyboard shortcuts window.
 - If a folder is empty, missing or unreadable, hdrview explains why and keeps any open photos and the current view.
 - Drag and drop isn't available, because winit 0.30 doesn't support file drops on native Wayland.
+- **Converter:** saves the current photo or whole folder as new files. It never replaces existing files and runs in the background, one photo at a time.
+  - **Formats:** JPEG, JPEG XL, PNG, TIFF and lossless WebP. HDR can be kept as a JPEG gain map, or as Rec. 2020 PQ in JPEG XL and PNG. Other output is SDR, in sRGB or Display P3.
+  - **Source:** uses the original file at full size, not the on-screen copy. RAWs are developed, never saved from their preview. Very large photos can need several GB of memory.
+  - **Privacy:** photo details are written again without face regions, focus points or, by default, location. Titles, captions and keywords are kept and could still name a place. TIFF keeps details as XMP, but not EXIF.
+  - **Saving:** uses `craft-atomic` from craft-libs, pinned to a reviewed commit because the release tag in its README doesn't exist.
+- HDR (PQ and HLG) colour JPEG XL files use hdrview's own decoder. The shared one tone maps HDR to SDR when asked for linear light. Greyscale and ICC-based HDR JPEG XL files still use the shared decoder.
 - It's a viewer, not an editor: rotation and RAW look settings change only what's shown, never the image file.
 
 **Formats**
@@ -54,8 +60,8 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 - HDR types: PQ, HLG, gain maps, linear float and developed RAW.
 
 **RAW**
-- Shows the camera's embedded preview by default, or develops from sensor data when HDR developing is on. By default, a suitable preview stands in while developing.
-- Looks: Accurate, Camera-like and ImageGlass. Accurate and Camera-like can be adjusted. ImageGlass is locked apart from the option to cap highlights.
+- HDR developing is off by default. RAWs are then developed in SDR, or shown as the camera preview if chosen in Settings. By default, a suitable preview stands in while either version develops. Messages say when a preview or older version is showing, or if developing fails.
+- Looks: Default, Accurate and Camera-like, in HDR and SDR. Only Accurate and Camera-like have sliders. Highlight capping is only for the Default look in HDR.
 
 **Behaviour to preserve**
 - Image values stay in scRGB, where 1.0 is SDR white and higher values are HDR. Interface changes must not clip, tint or tone map the photo.
@@ -64,28 +70,27 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 - Screen-size images load first, with full resolution only when needed. Decoding and thumbnails run on background threads. Don't block the UI thread with image work.
 - Memory budgets: 256 MB for the decoded image cache and 100 MB for gallery thumbnails. These are cache targets, not limits on the whole process.
 - Nearby images load ahead by default. After a RAW settings change, the old image stays up until the new one is ready.
-- Menu, toolbar and keyboard commands share the `Action` list. Keep the labels, shortcuts and shortcuts window in sync. Shortcuts are off while a widget has keyboard focus.
-- Viewing preferences are saved as readable text in `$XDG_CONFIG_HOME/hdrview/settings.conf` (or `~/.config/hdrview/settings.conf`). Keep existing keys working.
+- Menu, toolbar and keyboard commands share the `Action` list in `src/keys.rs`. Its keymap supplies every shortcut shown in the app. Shortcuts are off while a widget has keyboard focus.
+- Preferences are saved as readable text in `$XDG_CONFIG_HOME/hdrview/settings.conf` (or `~/.config/hdrview/settings.conf`). Keep existing keys working, including the Default look's old name. Environment overrides last for one run and aren't saved. Shortcuts are saved only if changed.
 
 **Terms:** headroom, SDR white, peak, gain map, develop, embedded preview, look, cap highlights.
 
 **Undecided**
 - Support beyond Linux. Some code is cross-platform, but automatic headroom needs a Wayland compositor and the memory readings use Linux's `/proc`.
 - Packaging, distribution and public release plans.
-- How closely future interface changes should follow ImageGlass.
 
 ## Brand Commitments
 
 - The name is lowercase: `hdrview`. It's used for the window title, app ID and settings folder.
 - Existing interface text is short, literal and technical, with British spelling ("Colour space"). Keeping that voice is *inferred*, not a confirmed brand rule.
-- ImageGlass is a separate product. Credit it where behaviour is matched, but don't present hdrview as an ImageGlass product or use its branding.
+- Don't name other image viewers in the app.
 
 ## Evidence on Hand
 
 - Behaviour is documented in source comments, tests and commit messages. `Cargo.toml` has the product description and the licence (MIT OR Apache-2.0).
 - Commit `584cc86` records peak memory falling from 1043 to 635 MB in a fast slideshow of LightCraft exports. That's one historical test, not a current or general benchmark.
 - `--check` and the performance panel can produce new measurements.
-- The repository has no README, logo, screenshots, sample photos, user research, testimonials or published comparison with ImageGlass. Don't invent any of these, or claim hdrview is faster than another viewer without measurements.
+- The repository has no README, logo, screenshots, sample photos, user research, testimonials or published comparisons with other viewers. Don't invent any of these, or claim hdrview is faster than another viewer without measurements.
 
 ## Product Principles
 
@@ -94,7 +99,7 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 1. **The photo comes first.** Controls support viewing and can be hidden; they never change how the photo is rendered.
 2. **Be accurate about HDR.** Use the display's reported headroom when available, and make clear when a value is manual or assumed, or output is SDR.
 3. **Keep browsing fast.** Show something useful early, finish in the background, and treat load time and memory as part of the design.
-4. **Keep it familiar.** Follow ImageGlass where that helps, and depart from it when HDR viewing needs something different.
+4. **Keep it familiar.** Use patterns people know from other image viewers, and change them when HDR needs something different. Keep rarely used options in Settings.
 5. **Keep control with the user.** Use sensible automatic defaults, with overrides for settings such as headroom and RAW look, and don't change the original files.
 
 ## Accessibility & Inclusion

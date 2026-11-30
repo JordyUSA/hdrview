@@ -48,6 +48,7 @@ pub(crate) fn heif_hdr(bytes: &[u8], tf: Transfer, nclx: Nclx) -> Result<Linear,
         format: "heic",
         source: (d.width, d.height),
         gain: None,
+        raw_preview: false,
         animation: None,
     })
 }
@@ -63,6 +64,7 @@ pub(crate) fn raw_preview(bytes: &[u8], target: &DecodeTarget) -> Result<Linear,
         lin.orientation = info.orientation.to_exif();
     }
     lin.format = "raw";
+    lin.raw_preview = true;
     Ok(lin)
 }
 
@@ -117,6 +119,7 @@ pub(crate) fn exr(bytes: &[u8], _target: &DecodeTarget) -> Result<Linear, String
         format: "exr",
         source: (w as u32, h as u32),
         gain: None,
+        raw_preview: false,
         animation: None,
     })
 }
@@ -136,6 +139,7 @@ pub(crate) fn radiance(bytes: &[u8], _target: &DecodeTarget) -> Result<Linear, S
         format: "hdr",
         source: (w as u32, h as u32),
         gain: None,
+        raw_preview: false,
         animation: None,
     })
 }

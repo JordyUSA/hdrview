@@ -4,12 +4,13 @@
 mod anim;
 pub mod gainmap;
 pub mod hdr_tf;
+mod jxl_hdr;
 mod nclx;
 mod other;
 mod png_hdr;
 mod raw;
 
-pub use raw::RawLook;
+pub use raw::{RawLook, RawMode};
 
 #[cfg(feature = "avif")]
 mod avif;
@@ -34,7 +35,7 @@ pub enum HdrKind {
     GainMap { alternate: f32 },
     /// Scene- or display-linear float data (EXR, Radiance, float TIFF/JXL).
     Linear,
-    /// A camera RAW's sensor data, developed scene-linear (see [`DecodeTarget::raw_hdr`]).
+    /// A camera RAW's sensor data, developed scene-linear (see [`RawMode::Hdr`]).
     Raw,
 }
 
@@ -58,9 +59,8 @@ pub struct DecodeTarget {
     pub fit: Option<(u32, u32)>,
     /// The GPU's largest texture side: larger images are scaled down to it.
     pub max_side: u32,
-    /// Develop camera RAWs from their sensor data in HDR with this look, instead of showing the
-    /// camera's embedded (SDR) preview.
-    pub raw_hdr: Option<RawLook>,
+    /// How to show camera RAWs.
+    pub raw: RawMode,
 }
 
 /// A gain map ready for the GPU: 8-bit codes, oriented like the base image, with the metadata
@@ -82,6 +82,10 @@ pub struct HdrImage {
     /// base in its own primaries (the shader applies the gain, then [`HdrImage::to_srgb`]).
     pub rgba: Vec<u16>,
     pub gain: Option<GainTexture>,
+    /// A camera RAW's embedded preview, not its sensor data.
+    pub raw_preview: bool,
+    /// What it was decoded for (only matters to RAWs).
+    pub raw_mode: RawMode,
     /// The frames of an animated image (frame 0 is also `rgba`).
     pub animation: Option<Animation>,
     /// Base primaries → sRGB, applied by the shader after the gain (identity otherwise).
@@ -163,6 +167,8 @@ impl HdrImage {
             height: 1,
             rgba: pixels.iter().flat_map(|p| [p[0], p[1], p[2], 1.0]).map(|v| half::f16::from_f32(v).to_bits()).collect(),
             gain: None,
+            raw_preview: false,
+            raw_mode: RawMode::Preview,
             animation: None,
             to_srgb: lightcraft_color::Mat3::IDENTITY.to_f32(),
             kind,
@@ -230,6 +236,8 @@ pub(crate) struct Linear {
     pub source: (u32, u32),
     /// The gain map of a gain map image (stored orientation).
     pub gain: Option<(GainImage, GainMapMeta)>,
+    /// A camera RAW's embedded preview, not its sensor data.
+    pub raw_preview: bool,
     /// An animated image's frames, already fitted (no orientation).
     pub animation: Option<Animation>,
 }
@@ -261,7 +269,7 @@ pub fn decode_preview_file(path: &Path, target: &DecodeTarget) -> Result<HdrImag
         let (pw, ph) = lin.source;
         // a preview of another shape is an edit's crop (some DNGs), not the photo as it develops
         let shape = |a: f64, b: f64| a.max(b) / a.min(b).max(1.0);
-        // (or the whole sensor's, as an aspect-ratio crop is undone for the ImageGlass look)
+        // (or the whole sensor's, as an aspect-ratio crop is undone for the Default look)
         let a = &info.active_area;
         let same = |w: usize, h: usize| (shape(f64::from(pw), f64::from(ph)) / shape(w as f64, h as f64) - 1.0).abs() <= 0.03;
         if !same(dw, dh) && !same(a.width, a.height) {
@@ -280,6 +288,28 @@ pub fn decode_preview_file(path: &Path, target: &DecodeTarget) -> Result<HdrImag
     Ok(img)
 }
 
+/// Decode `bytes` at full size for converting: nothing scaled, turned or put over a background.
+/// A camera RAW is developed (in HDR or SDR) with `look`, or an error: never its preview.
+pub(crate) fn decode_full(bytes: &[u8], hdr: bool, look: &RawLook) -> Result<Linear, String> {
+    let raw = RawMode::new(hdr, true, *look);
+    let target = DecodeTarget { fit: None, max_side: u32::MAX, raw };
+    match lightcraft_codecs::sniff(bytes) {
+        Some(Format::RawTiffLike | Format::RawOther) => raw::develop(bytes, &target, look, !hdr),
+        _ => decode_linear(bytes, &target),
+    }
+}
+
+/// Ease `c` into `headroom` from `room` below it (see [`HdrImage::roll_off_room`]), hue kept, as
+/// the shader does.
+pub fn roll_off(c: [f32; 3], headroom: f32, room: f32) -> [f32; 3] {
+    let (peak, knee) = (c[0].max(c[1]).max(c[2]), headroom - room);
+    if room <= 0.0 || peak <= knee {
+        return c;
+    }
+    let k = (knee + room * (1.0 - (-(peak - knee) / room).exp())) / peak;
+    c.map(|v| v * k)
+}
+
 fn decode_linear(bytes: &[u8], target: &DecodeTarget) -> Result<Linear, String> {
     match lightcraft_codecs::sniff(bytes) {
         Some(Format::Png) => match png_hdr::decode(bytes, target)? {
@@ -287,6 +317,10 @@ fn decode_linear(bytes: &[u8], target: &DecodeTarget) -> Result<Linear, String> 
             None => from_codecs(bytes, target, HdrKind::Sdr),
         },
         Some(Format::Jpeg) => match gainmap::decode(bytes, target)? {
+            Some(l) => Ok(l),
+            None => from_codecs(bytes, target, HdrKind::Sdr),
+        },
+        Some(Format::Jxl) => match jxl_hdr::decode(bytes)? {
             Some(l) => Ok(l),
             None => from_codecs(bytes, target, HdrKind::Sdr),
         },
@@ -325,6 +359,7 @@ pub(crate) fn from_codecs(bytes: &[u8], target: &DecodeTarget, kind: HdrKind) ->
         format: d.format.extension(),
         source: (d.source_width, d.source_height),
         gain: None,
+        raw_preview: false,
         animation: None,
     })
 }
@@ -360,7 +395,7 @@ pub(crate) fn fit_to(img: Rgb32f, alpha: Option<Plane>, target: &DecodeTarget, o
 
 /// Shared finish: fit, orientation, primaries to sRGB, alpha over a checkerboard, half floats.
 fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
-    let Linear { image, alpha, to_srgb, orientation, kind, format, source, gain, animation } = lin;
+    let Linear { image, alpha, to_srgb, orientation, kind, format, source, gain, animation, raw_preview } = lin;
     let (image, alpha) = fit_to(image, alpha, target, orientation);
     let o = Orientation::from_exif(orientation);
     let (image, alpha) = if orientation > 1 { (image.into_oriented(o), alpha.map(|a| a.into_oriented(o))) } else { (image, alpha) };
@@ -405,6 +440,8 @@ fn finish(lin: Linear, target: &DecodeTarget) -> HdrImage {
         height: h as u32,
         rgba,
         gain,
+        raw_preview,
+        raw_mode: target.raw,
         animation,
         to_srgb: shader_m,
         kind,
@@ -444,10 +481,10 @@ mod tests {
 
     #[test]
     fn fit_box_follows_orientation_and_texture_limit() {
-        let t = DecodeTarget { fit: Some((2000, 1000)), max_side: 16384, raw_hdr: None };
+        let t = DecodeTarget { fit: Some((2000, 1000)), max_side: 16384, raw: RawMode::Preview };
         assert_eq!(stored_box(&t, 1), (2000, 1000));
         assert_eq!(stored_box(&t, 6), (1000, 2000));
-        let t = DecodeTarget { fit: None, max_side: 8192, raw_hdr: None };
+        let t = DecodeTarget { fit: None, max_side: 8192, raw: RawMode::Preview };
         assert_eq!(stored_box(&t, 1), (8192, 8192));
     }
 
@@ -486,9 +523,10 @@ mod tests {
             format: "png",
             source: (2, 1),
             gain: None,
+            raw_preview: false,
             animation: None,
         };
-        let img = finish(lin, &DecodeTarget { fit: None, max_side: 16384, raw_hdr: None });
+        let img = finish(lin, &DecodeTarget { fit: None, max_side: 16384, raw: RawMode::Preview });
         assert_eq!((img.width, img.height), (1, 2));
         assert_eq!((img.source_width, img.source_height), (1, 2));
         assert_eq!(img.peak, 4.0);

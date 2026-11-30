@@ -46,10 +46,10 @@ pub struct RawLook {
     pub profile: bool,
     /// Rebuild partly clipped highlights from nearby colour (else: clip them neutral).
     pub rebuild_highlights: bool,
-    /// Ignore the rest and develop as ImageGlass does (see [`imageglass_tone`]), with what it
-    /// clips kept in HDR.
-    pub match_imageglass: bool,
-    /// With [`RawLook::match_imageglass`]: hold large bright areas near SDR white (see
+    /// Ignore the rest and develop with LibRaw's defaults (see [`libraw_tone`]), in HDR with
+    /// what they clip kept.
+    pub default_look: bool,
+    /// With [`RawLook::default_look`]: hold large bright areas near SDR white (see
     /// [`HighlightExpansion::for_image`]); else every photo's highlights are lifted fully.
     pub cap_highlights: bool,
 }
@@ -57,25 +57,55 @@ pub struct RawLook {
 impl RawLook {
     /// Colorimetric: what the camera's colour matrix says the scene was.
     pub const ACCURATE: RawLook =
-        RawLook { exposure: 1.0, contrast: 0.0, saturation: 1.0, profile: false, rebuild_highlights: true, match_imageglass: false, cap_highlights: false };
+        RawLook { exposure: 1.0, contrast: 0.0, saturation: 1.0, profile: false, rebuild_highlights: true, default_look: false, cap_highlights: false };
     /// Close to a camera's own rendering, with the highlights kept in HDR.
     pub const CAMERA: RawLook =
-        RawLook { exposure: 1.0, contrast: 0.6, saturation: 1.6, profile: true, rebuild_highlights: true, match_imageglass: false, cap_highlights: false };
-    /// ImageGlass's colours (LibRaw's defaults), its clipped highlights kept in HDR.
-    pub const IMAGEGLASS: RawLook = RawLook { match_imageglass: true, ..RawLook::CAMERA };
+        RawLook { exposure: 1.0, contrast: 0.6, saturation: 1.6, profile: true, rebuild_highlights: true, default_look: false, cap_highlights: false };
+    /// LibRaw's default colours and brightness; in HDR, the highlights they clip are kept.
+    pub const DEFAULT: RawLook = RawLook { default_look: true, ..RawLook::CAMERA };
 }
 
 impl Default for RawLook {
     fn default() -> RawLook {
-        RawLook::CAMERA
+        RawLook::DEFAULT
     }
 }
 
-/// A camera RAW: developed in HDR when `target` asks for it, else its embedded preview, unless
-/// that is missing or too small for `target`: then developed too, but kept within SDR white.
+/// How camera RAWs are shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RawMode {
+    /// The camera's embedded preview (developed when that is missing or too small).
+    Preview,
+    /// Developed from the sensor data, within SDR white.
+    Sdr(RawLook),
+    /// Developed from the sensor data, highlights kept above SDR white.
+    Hdr(RawLook),
+}
+
+impl RawMode {
+    /// The mode for these settings, without what makes no difference to it: two modes that
+    /// develop alike are equal.
+    pub fn new(hdr: bool, develop_sdr: bool, look: RawLook) -> RawMode {
+        let cap_highlights = look.cap_highlights && look.default_look && hdr;
+        let look = RawLook { cap_highlights, ..look };
+        match (hdr, develop_sdr) {
+            (true, _) => RawMode::Hdr(look),
+            (false, true) => RawMode::Sdr(look),
+            (false, false) => RawMode::Preview,
+        }
+    }
+}
+
+/// A camera RAW as `target.raw` asks. One that can't be developed shows its embedded preview; a
+/// preview that is missing or too small for `target` is developed instead, within SDR white.
 pub(crate) fn decode(bytes: &[u8], target: &DecodeTarget) -> Result<Linear, String> {
-    if let Some(look) = &target.raw_hdr {
-        return develop(bytes, target, look, false).or_else(|e| {
+    let developed = match &target.raw {
+        RawMode::Hdr(look) => Some(develop(bytes, target, look, false)),
+        RawMode::Sdr(look) => Some(develop(bytes, target, look, true)),
+        RawMode::Preview => None,
+    };
+    if let Some(developed) = developed {
+        return developed.or_else(|e| {
             log::warn!("RAW develop failed ({e}); showing the embedded preview");
             raw_preview(bytes, target)
         });
@@ -111,8 +141,8 @@ fn preview_too_small(bytes: &[u8], preview: (u32, u32), target: &DecodeTarget) -
 /// linear BT.2020, `look`, and scene-linear values kept above SDR white (`sdr`: rolled off to it).
 pub(crate) fn develop(bytes: &[u8], target: &DecodeTarget, look: &RawLook, sdr: bool) -> Result<Linear, String> {
     let mut raw = lightcraft_raw::decode(bytes).map_err(|e| e.to_string())?;
-    fill_matrix(&mut raw, look.match_imageglass);
-    if look.match_imageglass {
+    fill_matrix(&mut raw, look.default_look);
+    if look.default_look {
         raw.crop = without_aspect_crop(raw.crop, raw.active_area);
         adjust_maximum(&mut raw);
     }
@@ -123,7 +153,7 @@ pub(crate) fn develop(bytes: &[u8], target: &DecodeTarget, look: &RawLook, sdr: 
     let binned = if k >= 2 { raw.develop_binned_masked(k, CLIP).map_err(|e| e.to_string())? } else { None };
     let white = color::as_shot_white_xy(&raw);
     let t = color::camera_transform(&raw, white);
-    let rebuild = look.rebuild_highlights || look.match_imageglass;
+    let rebuild = look.rebuild_highlights || look.default_look;
     let mut image = match binned {
         Some((mut img, mask)) if rebuild => {
             highlight::reconstruct_masked(&mut img, t.wb, CLIP, [1.0; 3], &mask);
@@ -142,17 +172,23 @@ pub(crate) fn develop(bytes: &[u8], target: &DecodeTarget, look: &RawLook, sdr: 
         highlight::clip_neutral(&mut image, t.wb, CLIP);
     }
     let to_srgb = hdr_tf::to_srgb_matrix(&REC2020);
-    if look.match_imageglass && !sdr {
-        imageglass_tone(&mut image, &mat_mul(&to_srgb, &t.matrix.to_f32()), t.wb, look.cap_highlights);
+    if look.default_look {
+        libraw_tone(&mut image, &mat_mul(&to_srgb, &t.matrix.to_f32()), t.wb);
+        if sdr {
+            clip_white(&mut image);
+        } else {
+            lift_highlights(&mut image, look.cap_highlights);
+        }
         return Ok(Linear {
             image,
             alpha: None,
             to_srgb: lightcraft_color::Mat3::IDENTITY.to_f32(),
             orientation,
-            kind: HdrKind::Raw,
+            kind: if sdr { HdrKind::Sdr } else { HdrKind::Raw },
             format: "raw",
             source: (dw as u32, dh as u32),
             gain: None,
+            raw_preview: false,
             animation: None,
         });
     }
@@ -187,6 +223,7 @@ pub(crate) fn develop(bytes: &[u8], target: &DecodeTarget, look: &RawLook, sdr: 
         format: "raw",
         source: (dw as u32, dh as u32),
         gain: None,
+        raw_preview: false,
         animation: None,
     })
 }
@@ -254,19 +291,14 @@ fn adobe_matrix(make: &str, model: &str) -> Option<lightcraft_color::Mat3> {
     Some(lightcraft_color::Mat3([[v(0), v(1), v(2)], [v(3), v(4), v(5)], [v(6), v(7), v(8)]]))
 }
 
-/// Develop as ImageGlass does: it reads RAWs through ImageMagick, i.e. LibRaw's `dcraw_process`
-/// with its defaults (camera white balance, sRGB output, highlights clipped, auto-brighten, the
-/// BT.709 curve), and shows the result as sRGB. So, on white-balanced camera RGB `image` (clipped
-/// highlights rebuilt above 1), `m` to linear sRGB: set white at the brightest channel's 99th
-/// percentile of the [0, 1]-clipped picture (`auto_bright_thr` 1 %, LibRaw's 8192-bin
-/// histogram); encode with the BT.709 curve (`gamm` 0.45 / 4.5) and decode as sRGB.
-/// That is ImageGlass's picture; below middle grey ([`HDR_KNEE`]) exactly so. Above, it is lifted
-/// into HDR (hue kept, see [`HighlightExpansion`]), what LibRaw clips flat rising beyond in the
-/// colour LibRaw clips it to; `cap`:
-/// only as much as this photo takes without large areas glaring
-/// ([`HighlightExpansion::for_image`]). The viewer eases the result into whatever headroom the
-/// display has. Linear sRGB out.
-fn imageglass_tone(image: &mut Rgb32f, m: &[[f32; 3]; 3], wb: [f32; 3], cap: bool) {
+/// LibRaw's picture: what its `dcraw_process` makes with its defaults (camera white balance, sRGB
+/// output, highlights clipped, auto-brighten, the BT.709 curve), shown as sRGB. So, on
+/// white-balanced camera RGB `image` (clipped highlights rebuilt above 1), `m` to linear sRGB:
+/// set white at the brightest channel's 99th percentile of the [0, 1]-clipped picture
+/// (`auto_bright_thr` 1 %, LibRaw's 8192-bin histogram); encode with the BT.709 curve (`gamm`
+/// 0.45 / 4.5) and decode as sRGB. Linear sRGB out, what LibRaw clips left above 1: see
+/// [`clip_white`] and [`lift_highlights`].
+fn libraw_tone(image: &mut Rgb32f, m: &[[f32; 3]; 3], wb: [f32; 3]) {
     const BINS: usize = 0x2000;
     let w = image.width;
     par_rows(&mut image.data, w, |_, row| {
@@ -304,14 +336,33 @@ fn imageglass_tone(image: &mut Rgb32f, m: &[[f32; 3]; 3], wb: [f32; 3], cap: boo
             *p = p.map(|v| srgb_decode(curve.encode(v / white)));
         }
     });
+}
+
+/// [`libraw_tone`]'s picture in SDR: each channel clipped at white, as LibRaw does.
+fn clip_white(image: &mut Rgb32f) {
+    let w = image.width;
+    par_rows(&mut image.data, w, |_, row| {
+        for p in row {
+            *p = p.map(|v| v.min(1.0));
+        }
+    });
+}
+
+/// [`libraw_tone`]'s picture in HDR: below middle grey ([`HDR_KNEE`]) exactly it, above lifted
+/// (hue kept, see [`HighlightExpansion`]), what LibRaw clips flat rising beyond in the colour
+/// LibRaw clips it to; `cap`: only as much as this photo takes without large areas glaring
+/// ([`HighlightExpansion::for_image`]). The viewer eases the result into whatever headroom the
+/// display has.
+fn lift_highlights(image: &mut Rgb32f, cap: bool) {
+    let w = image.width;
     let expand = if cap { HighlightExpansion::for_image(&image.data) } else { HighlightExpansion::new(1.0) };
     par_rows(&mut image.data, w, |_, row| {
         for p in row {
             let m = p[0].max(p[1]).max(p[2]);
             if m > HDR_KNEE {
-                // past ImageGlass's white, ImageGlass's colour (each channel clipped there), brighter:
+                // past LibRaw's white, LibRaw's colour (each channel clipped there), brighter:
                 // a star's or glint's demosaic false colour, a rebuilt highlight's guessed one, stays
-                // as near white as ImageGlass shows it instead of lit up purple
+                // as near white as LibRaw shows it instead of lit up purple
                 let k = expand.apply(m);
                 *p = if m > 1.0 { p.map(|v| v.min(1.0) * k) } else { p.map(|v| v * k / m) };
             }
@@ -319,13 +370,13 @@ fn imageglass_tone(image: &mut Rgb32f, m: &[[f32; 3]; 3], wb: [f32; 3], cap: boo
     });
 }
 
-/// Where [`imageglass_tone`] starts lifting above ImageGlass's picture: middle grey
-/// (display-linear; ≈ 0.46 sRGB-encoded), darker tones stay exactly ImageGlass's. The lift is
+/// Where [`libraw_tone`] starts lifting above LibRaw's picture: middle grey
+/// (display-linear; ≈ 0.46 sRGB-encoded), darker tones stay exactly LibRaw's. The lift is
 /// spread over the 2.5 stops from there to white, so contrast rises evenly (at most 1.6×) and
 /// no tone (skin) shows where SDR ends and HDR begins.
 const HDR_KNEE: f32 = 0.18;
 
-/// The most [`HighlightExpansion`] lifts ImageGlass's white, in stops; what it clips rises up to
+/// The most [`HighlightExpansion`] lifts LibRaw's white, in stops; what it clips rises up to
 /// [`HDR_EASE`] stops beyond (both scaled down together for photos with large bright areas).
 const HDR_MAX_LIFT: f32 = 1.0;
 const HDR_EASE: f32 = 1.0;
@@ -336,25 +387,25 @@ const HDR_AREA: f32 = 0.03;
 const HDR_AREA_LIMIT: f32 = 1.25;
 
 /// Lifts display-linear `m` above [`HDR_KNEE`], in stops `u` above the knee: by `lift`·
-/// smoothstep(`u / u_white`) up to ImageGlass's white (1.0), so tones leave its picture smoothly
+/// smoothstep(`u / u_white`) up to LibRaw's white (1.0), so tones leave its picture smoothly
 /// and its white ends up `lift` stops above SDR white; what it clips (rebuilt highlights) eases
 /// out above that towards `ease` more stops, keeping its gradation. Smooth, monotone.
 struct HighlightExpansion {
     lift: f32,
     ease: f32,
-    /// Stops from the knee to ImageGlass's white.
+    /// Stops from the knee to LibRaw's white.
     u_white: f32,
 }
 
 impl HighlightExpansion {
-    /// At `strength` 0..=1 of [`HDR_MAX_LIFT`] and [`HDR_EASE`] (0: ImageGlass's picture, what it
+    /// At `strength` 0..=1 of [`HDR_MAX_LIFT`] and [`HDR_EASE`] (0: LibRaw's picture, what it
     /// clips held at its white).
     fn new(strength: f32) -> HighlightExpansion {
         let s = strength.clamp(0.0, 1.0);
         HighlightExpansion { lift: s * HDR_MAX_LIFT, ease: (s * HDR_EASE).max(1e-3), u_white: (1.0 / HDR_KNEE).log2() }
     }
 
-    /// The largest strength keeping all but [`HDR_AREA`] of `pixels` (ImageGlass's picture, with
+    /// The largest strength keeping all but [`HDR_AREA`] of `pixels` (LibRaw's picture, with
     /// what it clips above 1) under [`HDR_AREA_LIMIT`]: a photo whose bright parts are small
     /// (lamps, glints, a sunlit edge) gets them bright; a wide bright or blown sky stays near white.
     fn for_image(pixels: &[[f32; 3]]) -> HighlightExpansion {
@@ -392,7 +443,7 @@ impl HighlightExpansion {
 }
 
 /// LibRaw ignores the in-camera aspect-ratio crop (a Panasonic shot in 16:9 or 1:1), so
-/// ImageGlass shows the whole sensor: undo a crop that cuts more than 5 % off a side's length,
+/// its picture is of the whole sensor: undo a crop that cuts more than 5 % off a side's length,
 /// keeping the few-pixel border trims (ARW and NEF active areas hold junk columns there).
 fn without_aspect_crop(crop: lightcraft_raw::Rect, active: lightcraft_raw::Rect) -> lightcraft_raw::Rect {
     let mut c = crop;
@@ -408,7 +459,7 @@ fn without_aspect_crop(crop: lightcraft_raw::Rect, active: lightcraft_raw::Rect)
 /// LibRaw's `adjust_maximum_thr` (0.75 by default): when the brightest sample, above black, is
 /// under the white level the file states but over 3/4 of it, that is where the sensor really
 /// saturates, and it becomes white. Otherwise a blown green stops short of white while white
-/// balance lifts red and blue past it: magenta highlights LibRaw (ImageGlass) doesn't show.
+/// balance lifts red and blue past it: magenta highlights LibRaw doesn't show.
 fn adjust_maximum(raw: &mut RawImage) {
     const THRESHOLD: f32 = 0.75;
     let (a, cpp) = (raw.active_area, raw.cpp);
@@ -594,8 +645,44 @@ mod tests {
         px[..200].fill([6.0; 3]);
         let e = HighlightExpansion::for_image(&px);
         assert!(e.apply(6.0) <= HDR_AREA_LIMIT + 1e-3, "{}", e.apply(6.0));
-        // strength 0 is ImageGlass's picture, clipped at its white
+        // strength 0 is LibRaw's picture, clipped at its white
         assert!((HighlightExpansion::new(0.0).apply(50.0) - 1.0).abs() < 2e-3);
+    }
+
+    #[test]
+    fn default_look_in_sdr_is_its_hdr_without_the_lift() {
+        let mut sdr = Rgb32f::new(64, 4);
+        for (i, p) in sdr.data.iter_mut().enumerate() {
+            let v = (i % 64) as f32 / 40.0; // past the clip
+            *p = [v, v * 0.8, v * 0.5];
+        }
+        let identity = lightcraft_color::Mat3::IDENTITY.to_f32();
+        libraw_tone(&mut sdr, &identity, [1.0; 3]);
+        let mut hdr = sdr.clone();
+        clip_white(&mut sdr);
+        lift_highlights(&mut hdr, false);
+        let (mut same, mut brighter) = (0, 0);
+        for (s, h) in sdr.data.iter().zip(&hdr.data) {
+            assert!(s.iter().all(|v| (0.0..=1.0).contains(v)), "{s:?}");
+            if h.iter().all(|v| *v <= HDR_KNEE) {
+                assert_eq!(s, h);
+                same += 1;
+            } else if h[0] > 1.0 {
+                brighter += 1;
+            }
+        }
+        assert!(same > 0 && brighter > 0);
+        assert_eq!(sdr.data[63][0], 1.0);
+    }
+
+    #[test]
+    fn raw_modes_that_develop_alike_are_equal() {
+        let cap = |look| RawLook { cap_highlights: true, ..look };
+        assert_eq!(RawMode::new(false, true, cap(RawLook::DEFAULT)), RawMode::Sdr(RawLook::DEFAULT));
+        assert_eq!(RawMode::new(true, true, cap(RawLook::CAMERA)), RawMode::Hdr(RawLook::CAMERA));
+        assert_eq!(RawMode::new(true, false, cap(RawLook::DEFAULT)), RawMode::Hdr(cap(RawLook::DEFAULT)));
+        assert_eq!(RawMode::new(false, false, RawLook::DEFAULT), RawMode::Preview);
+        assert_eq!(RawLook::default(), RawLook::DEFAULT);
     }
 
     #[test]
@@ -610,7 +697,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod imageglass_dump {
+mod libraw_dump {
     use super::*;
 
     /// `HDRVIEW_RAWS=<file>…` (newline-separated): active area and default crop of each.
@@ -625,15 +712,15 @@ mod imageglass_dump {
         }
     }
 
-    /// `HDRVIEW_RAW=<file> HDRVIEW_DUMP=<out>`: the ImageGlass-matched develop at full size, as
+    /// `HDRVIEW_RAW=<file> HDRVIEW_DUMP=<out>`: the Default look's develop at full size, as
     /// `w h` (u32 LE) then linear sRGB f32 RGB, for comparing with LibRaw.
     #[test]
     #[ignore]
     fn dump() {
         let (Ok(path), Ok(out)) = (std::env::var("HDRVIEW_RAW"), std::env::var("HDRVIEW_DUMP")) else { return };
         let bytes = std::fs::read(path).unwrap();
-        let look = RawLook::IMAGEGLASS;
-        let t = DecodeTarget { fit: None, max_side: 16384, raw_hdr: Some(look) };
+        let look = RawLook::DEFAULT;
+        let t = DecodeTarget { fit: None, max_side: 16384, raw: RawMode::Hdr(look) };
         let l = develop(&bytes, &t, &look, false).unwrap();
         let mut v = Vec::new();
         v.extend((l.image.width as u32).to_le_bytes());

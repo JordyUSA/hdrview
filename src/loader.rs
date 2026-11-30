@@ -100,6 +100,11 @@ impl Loader {
         }
     }
 
+    /// How much the cache may hold, bytes (what is over goes at the next [`Loader::poll`]).
+    pub fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+    }
+
     /// Decode results that arrived since the last call.
     pub fn poll(&mut self) {
         let epoch = self.epoch.load(Ordering::Acquire);
@@ -185,6 +190,7 @@ impl Loader {
     /// Decode images matching `pred` again, keeping the cached ones on screen meanwhile (a
     /// setting they were decoded for changed); results in flight are dropped.
     pub fn refresh(&mut self, pred: impl Fn(Key, &HdrImage) -> bool) {
+        self.errors.clear(); // (they may decode with the new setting)
         self.epoch.fetch_add(1, Ordering::AcqRel);
         for (k, e) in &mut self.cache {
             e.stale |= pred(*k, &e.image);
@@ -261,7 +267,7 @@ fn worker(shared: &(Mutex<Shared>, Condvar), tx: &Sender<Done>, ctx: &egui::Cont
 
 /// Return freed heap pages to the OS (glibc keeps them otherwise, so the process looks as
 /// large as its biggest decode ever was).
-fn trim_heap() {
+pub fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only walks the allocator's own free lists; it is thread-safe.
     unsafe {
