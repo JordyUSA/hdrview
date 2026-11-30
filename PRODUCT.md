@@ -35,7 +35,7 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 - Opens a file or folder from the command line or a file dialog, then browses that folder's images in natural name order. It doesn't search subfolders.
 - The window starts maximized. Full screen hides the menu bar, toolbar and gallery.
 - HDR needs native Wayland; X11/XWayland windows don't get an HDR surface. KWin has had the most specific work, including HDR metadata for KWin 6.8.
-- Without an HDR surface, HDR images are fitted to SDR. If the display's headroom isn't reported, 4× is assumed. The menu bar shows photo and display status separately, labels manual and assumed headroom, and shows when there's no HDR headroom.
+- Without an HDR surface, HDR images are fitted to SDR. If the display's headroom isn't reported, 4× is assumed. The menu bar shows photo and display status separately, labels manual and assumed headroom, and shows when there's no HDR headroom. A manual limit never goes above the display's reported headroom, because that can make the compositor darken the whole window. With several displays, hdrview uses the highest reported value because it can't tell which display it's on. An SDR display connected alongside an HDR one can therefore still look darker.
 - The performance panel is measured like the one in a matching ImageGlass build, for side-by-side comparison.
 - `--check` decodes files without opening a window and reports image type and timings. `HDRVIEW_*` environment variables override some behaviour at startup.
 
@@ -44,6 +44,8 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 **Viewing**
 - Zoom at the cursor, pan, fit, 100 %, quarter-turn rotation, full screen, slideshow (4 s by default), and animated GIF playback.
 - Optional menu bar, toolbar, thumbnail gallery, info overlay and performance panel, plus a keyboard shortcuts window.
+- If a folder is empty, missing or unreadable, hdrview explains why and keeps any open photos and the current view.
+- Drag and drop isn't available, because winit 0.30 doesn't support file drops on native Wayland.
 - It's a viewer, not an editor: rotation and RAW look settings change only what's shown, never the image file.
 
 **Formats**
@@ -97,4 +99,4 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 
 ## Accessibility & Inclusion
 
-No accessibility standard or specific user needs have been set; this is undecided. Commands in the shared `Action` list have keyboard shortcuts, and toolbar buttons have hover text with their names and shortcuts. This isn't full keyboard access: some settings have no shortcut. Screen reader support, contrast and text scaling haven't been assessed.
+No accessibility standard or specific user needs have been set; this is undecided. Commands in the shared `Action` list have keyboard shortcuts, and toolbar buttons have hover text with their names and shortcuts. This isn't full keyboard access: some settings have no shortcut. AccessKit is on. Toolbar buttons, gallery tiles and the image area have accessible names, and the interface tests check key names. Orca and text scaling haven't been tested. Contrast was measured for main text in SDR screenshots, but not for every state or on an HDR display.

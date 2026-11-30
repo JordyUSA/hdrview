@@ -46,6 +46,9 @@ impl Default for Settings {
 
 impl Settings {
     fn path() -> Option<PathBuf> {
+        if cfg!(test) {
+            return None; // tests run the app: the user's own settings stay out of it
+        }
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -173,7 +176,7 @@ mod tests {
     #[test]
     fn ignores_junk() {
         let s = Settings::parse("raw_hdr = yes\nheadroom = 900\nraw_contrast = 0.4\nnonsense\nwhat = 1\n");
-        assert_eq!(s.raw_hdr, false);
+        assert!(!s.raw_hdr);
         assert_eq!(s.manual_headroom, None);
         assert_eq!(s.raw_look.contrast, 0.4);
     }

@@ -386,6 +386,12 @@ impl Presenter {
         Some(Presenter { hdr, max_side: rs.device.limits().max_texture_dimension_2d, encode_srgb: !hdr && !format.is_srgb() })
     }
 
+    /// One for an HDR surface that is never drawn to, for tests.
+    #[cfg(test)]
+    pub(crate) fn test_hdr() -> Presenter {
+        Presenter { hdr: true, max_side: 8192, encode_srgb: false }
+    }
+
     /// Draw `d` into `rect`.
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, d: Draw<'_>) {
         let cb = Callback {

@@ -282,6 +282,7 @@ fn imageglass_tone(image: &mut Rgb32f, m: &[[f32; 3]; 3], wb: [f32; 3], cap: boo
     }
     let perc = image.data.len() as f64 * 0.01;
     let mut top = 32;
+    #[allow(clippy::needless_range_loop)] // (`val` changes as each channel is walked)
     for c in 0..3 {
         let (mut val, mut total) = (BINS, 0u64);
         loop {

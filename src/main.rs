@@ -5,6 +5,7 @@ mod decode;
 mod files;
 mod gallery;
 mod headroom;
+mod icons;
 mod loader;
 mod perf;
 mod present;

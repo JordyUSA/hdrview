@@ -109,6 +109,8 @@ impl Gallery {
             for (i, path) in files.iter().enumerate().take(last).skip(first) {
                 let rect = rect_of(i);
                 let resp = ui.interact(rect, ui.id().with(("thumb", i)), Sense::click());
+                let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, i == current, &name));
                 let painter = ui.painter();
                 if i == current {
                     painter.rect_filled(rect.shrink(1.0), 4.0, visuals.selection.bg_fill);
@@ -131,7 +133,6 @@ impl Gallery {
                         painter.rect_filled(frame.shrink(size * 0.1), 2.0, Color32::from_gray(40));
                     }
                 }
-                let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 if names {
                     let color = if i == current { visuals.selection.stroke.color } else { visuals.text_color() };
                     let mut job = egui::text::LayoutJob::single_section(
@@ -142,6 +143,9 @@ impl Gallery {
                     job.halign = Align::Center;
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
                     painter.galley(egui::pos2(rect.center().x, frame.max.y + PAD * 0.5), galley, Color32::WHITE);
+                }
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(rect.shrink(1.0), 4.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
                 }
                 if resp.on_hover_text(name).clicked() {
                     clicked = Some(i);

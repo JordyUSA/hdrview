@@ -20,6 +20,49 @@ pub fn is_image(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// Why a folder can't be browsed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// It has no images the viewer opens.
+    Empty,
+    Missing,
+    Unreadable(String),
+}
+
+impl Problem {
+    fn from_io(e: &std::io::Error) -> Problem {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => Problem::Missing,
+            std::io::ErrorKind::PermissionDenied => Problem::Unreadable("permission denied".into()),
+            _ => Problem::Unreadable(e.to_string()),
+        }
+    }
+
+    /// What to tell the user about `path`.
+    pub fn text(&self, path: &Path) -> String {
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        match self {
+            Problem::Empty => format!("No supported photos in “{name}”"),
+            Problem::Missing => format!("Can't find “{name}”"),
+            Problem::Unreadable(why) => format!("Can't read “{name}”: {why}"),
+        }
+    }
+}
+
+/// [`list`], or what is wrong with the folder `arg`. (A file is always listed: the view says why
+/// it can't be shown. A missing path is taken for a folder unless it is named like an image.)
+pub fn open(arg: &Path) -> Result<(Vec<PathBuf>, usize), Problem> {
+    match std::fs::metadata(arg) {
+        Ok(m) if m.is_dir() => {
+            std::fs::read_dir(arg).map_err(|e| Problem::from_io(&e))?;
+        }
+        Err(e) if !is_image(arg) => return Err(Problem::from_io(&e)),
+        _ => {}
+    }
+    let (files, index) = list(arg);
+    if files.is_empty() { Err(Problem::Empty) } else { Ok((files, index)) }
+}
+
 /// The images to browse for `arg` (a file or a folder) and the index to start at.
 pub fn list(arg: &Path) -> (Vec<PathBuf>, usize) {
     let (dir, start) = if arg.is_dir() { (arg.to_path_buf(), None) } else { (arg.parent().map(Path::to_path_buf).unwrap_or_default(), Some(arg)) };
@@ -86,6 +129,24 @@ fn trim_zeros(d: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_problems_are_told_apart() {
+        let dir = std::env::temp_dir().join(format!("hdrview-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        assert_eq!(open(&dir), Err(Problem::Empty));
+        assert_eq!(open(&dir.join("gone")), Err(Problem::Missing));
+        // files are listed whatever they are
+        assert_eq!(open(&dir.join("notes.txt")), Ok((vec![dir.join("notes.txt")], 0)));
+        std::fs::write(dir.join("a.png"), "").unwrap();
+        assert_eq!(open(&dir), Ok((vec![dir.join("a.png")], 0)));
+        assert_eq!(open(&dir.join("gone.jpg")).unwrap().1, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let denied = Problem::from_io(&std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(denied.text(Path::new("/x/Private")), "Can't read “Private”: permission denied");
+        assert_eq!(Problem::Empty.text(Path::new("/")), "No supported photos in “/”");
+    }
 
     #[test]
     fn natural_order() {

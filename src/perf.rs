@@ -139,7 +139,9 @@ impl Perf {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("⏱ Performance — {app}")).strong().size(16.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✖").on_hover_text("Close  (F8)").clicked() {
+                        let close = ui.button("✖").on_hover_text("Close  (F8 or Esc)");
+                        close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+                        if close.clicked() {
                             open = false;
                         }
                         if ui.button("Reset").clicked() {

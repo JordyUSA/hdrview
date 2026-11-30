@@ -7,9 +7,10 @@ use std::sync::Arc;
 use egui::{Align2, Color32, Key as K, Pos2, Rect, Sense, Vec2};
 
 use crate::decode::{DecodeTarget, HdrImage, HdrKind, RawLook, gainmap};
-use crate::files;
+use crate::files::{self, Problem};
 use crate::gallery::Gallery;
-use crate::headroom;
+use crate::headroom::{self, Limits};
+use crate::icons::Icon;
 use crate::loader::{Key, Level, Loader};
 use crate::perf::Perf;
 use crate::present::{Draw, Presenter};
@@ -22,8 +23,12 @@ const CACHE_BUDGET: usize = 256 << 20;
 const PREFETCH: usize = 2;
 /// Slideshow interval.
 const SLIDESHOW_SECONDS: f64 = 4.0;
-/// Display headroom (scRGB peak / SDR white) until the compositor reports one.
-const DEFAULT_HEADROOM: f32 = 4.0;
+/// How long a hint stays.
+const HINT_SECONDS: f64 = 4.0;
+/// The toolbar's buttons: their side and the gap between them; a separator between groups.
+const TOOL: f32 = 30.0;
+const TOOL_GAP: f32 = 2.0;
+const TOOL_SEPARATOR: f32 = 6.0;
 
 /// Behind text over the image: opaque, as an HDR highlight outshines the text through any scrim.
 const OVERLAY_FILL: Color32 = Color32::from_gray(18);
@@ -41,11 +46,10 @@ enum Output {
 }
 
 impl Output {
-    /// (A headroom that reads as 1.0× is none.)
-    fn new(hdr_surface: bool, headroom: f32) -> Output {
+    fn new(hdr_surface: bool, value: f32) -> Output {
         match hdr_surface {
             false => Output::Sdr,
-            true if headroom < 1.05 => Output::NoHeadroom,
+            true if value < headroom::SOME => Output::NoHeadroom,
             true => Output::Hdr,
         }
     }
@@ -59,12 +63,17 @@ impl Output {
     }
 
     /// The menu bar's text: with the headroom, and where it's from unless the display reports it.
-    fn status(self, headroom: f32, source: &str) -> String {
-        let note = if source == "from display" { String::new() } else { format!(" ({source})") };
-        match self {
-            Output::Sdr => self.label().into(),
-            Output::NoHeadroom => format!("{}{note}", self.label()),
-            Output::Hdr => format!("{} {headroom:.1}×{note}", self.label()),
+    fn status(self, limits: Limits) -> String {
+        let note = match (limits.over(), limits.manual, limits.reported) {
+            (Some(_), ..) | (None, None, Some(_)) => "",
+            (None, Some(_), _) => " (manual)",
+            (None, None, None) => " (assumed)",
+        };
+        match (self, limits.over()) {
+            (Output::Sdr, _) => self.label().into(),
+            (Output::NoHeadroom, _) => format!("{}{note}", self.label()),
+            (Output::Hdr, Some(m)) => format!("{} {:.1}× · Manual limit: {m:.1}×", self.label(), limits.value()),
+            (Output::Hdr, None) => format!("{} {:.1}×{note}", self.label(), limits.value()),
         }
     }
 }
@@ -74,6 +83,7 @@ impl Output {
 enum Back {
     /// (egui closes the menu itself.)
     Menu,
+    Problem,
     Shortcuts,
     Performance,
     Slideshow,
@@ -82,11 +92,20 @@ enum Back {
 }
 
 impl Back {
-    fn next(menu: bool, shortcuts: bool, performance: bool, slideshow: bool, fullscreen: bool) -> Back {
-        [(menu, Back::Menu), (shortcuts, Back::Shortcuts), (performance, Back::Performance), (slideshow, Back::Slideshow), (fullscreen, Back::Fullscreen)]
-            .into_iter()
-            .find_map(|(open, back)| open.then_some(back))
-            .unwrap_or(Back::Quit)
+    /// The first of these that is open.
+    fn next(open: [(bool, Back); 6]) -> Back {
+        open.into_iter().find_map(|(open, back)| open.then_some(back)).unwrap_or(Back::Quit)
+    }
+}
+
+/// What to say when a bar was shown or hidden, if it can't be seen to have been.
+fn bar_hint(bar: Action, on: bool, fullscreen: bool) -> Option<String> {
+    let (name, key) = (bar.label(), bar.shortcut());
+    match (on, fullscreen) {
+        (true, false) => None,
+        (true, true) => Some(format!("{name} will show outside full screen")),
+        (false, false) => Some(format!("{name} hidden · Press {key} to show")),
+        (false, true) => Some(format!("{name} will stay hidden outside full screen · Press {key} to show")),
     }
 }
 
@@ -125,7 +144,7 @@ enum Action {
 impl Action {
     fn label(self) -> &'static str {
         match self {
-            Action::Open => "Open…",
+            Action::Open => "Open File…",
             Action::OpenFolder => "Open Folder…",
             Action::Quit => "Quit",
             Action::Prev => "Previous",
@@ -160,8 +179,9 @@ impl Action {
             Action::Open => "Ctrl+O",
             Action::OpenFolder => "Ctrl+Shift+O",
             Action::Quit => "Q",
-            Action::Prev => "←",
-            Action::Next => "→",
+            // (the proportional font has no arrows)
+            Action::Prev => "Left",
+            Action::Next => "Right",
             Action::First => "Home",
             Action::Last => "End",
             Action::Fit => "0",
@@ -260,6 +280,10 @@ pub struct App {
     /// Why a RAW's SDR preview is on screen in HDR develop mode (`None`: it isn't).
     raw_status: Option<&'static str>,
     show_shortcuts: bool,
+    /// The folder that couldn't be opened, and why (until closed, or something opens).
+    problem: Option<(PathBuf, Problem)>,
+    /// A hint over the view, and when it goes.
+    hint: Option<(String, f64)>,
     /// Load times and memory, for comparing with ImageGlass.
     perf: Perf,
     show_perf: bool,
@@ -318,6 +342,8 @@ impl App {
             shown: None,
             raw_status: None,
             show_shortcuts: false,
+            problem: None,
+            hint: None,
             perf: Perf::new(),
             show_perf: std::env::var("HDRVIEW_PERF").is_ok_and(|v| v == "1"),
             view_status: None,
@@ -337,7 +363,16 @@ impl App {
     }
 
     fn open(&mut self, path: &std::path::Path) {
-        let (files, index) = files::list(path);
+        // a folder that can't be browsed leaves what is open as it is
+        let (files, index) = match files::open(path) {
+            Ok(found) => found,
+            Err(problem) => {
+                log::info!("{}: {problem:?}", path.display());
+                self.problem = Some((path.to_path_buf(), problem));
+                return;
+            }
+        };
+        self.problem = None;
         self.files = files;
         self.index = index;
         self.loader.clear();
@@ -393,9 +428,13 @@ impl App {
         }
     }
 
-    /// The headroom in use: the user's, else the display's, else a guess.
+    fn limits(&self) -> Limits {
+        Limits { manual: self.manual_headroom, reported: self.probe.get() }
+    }
+
+    /// The headroom in use.
     fn headroom(&self) -> f32 {
-        self.manual_headroom.or(self.probe.get()).unwrap_or(DEFAULT_HEADROOM)
+        self.limits().value()
     }
 
     /// The headroom as the decoders and shader see it (an SDR surface has none).
@@ -447,7 +486,7 @@ impl App {
     }
 
     fn set_manual_headroom(&mut self, h: Option<f32>) {
-        self.manual_headroom = h.map(|h| h.clamp(1.0, 100.0));
+        self.manual_headroom = h.map(|h| h.clamp(1.0, headroom::MAX));
     }
 
     fn run(&mut self, ctx: &egui::Context, action: Action) {
@@ -495,11 +534,26 @@ impl App {
                 };
             }
             Action::Info => self.show_info = !self.show_info,
-            Action::MenuBar => self.show_menu = !self.show_menu,
-            Action::Toolbar => self.show_toolbar = !self.show_toolbar,
-            Action::Gallery => self.show_gallery = !self.show_gallery,
-            Action::HeadroomUp => self.set_manual_headroom(Some(self.headroom() * 1.25)),
-            Action::HeadroomDown => self.set_manual_headroom(Some(self.headroom() / 1.25)),
+            Action::MenuBar | Action::Toolbar | Action::Gallery => {
+                let shown = match action {
+                    Action::MenuBar => &mut self.show_menu,
+                    Action::Toolbar => &mut self.show_toolbar,
+                    _ => &mut self.show_gallery,
+                };
+                *shown = !*shown;
+                let until = ctx.input(|i| i.time) + HINT_SECONDS;
+                self.hint = bar_hint(action, *shown, fullscreen).map(|text| (text, until));
+            }
+            Action::HeadroomUp => {
+                if let Some(h) = self.limits().raised() {
+                    self.set_manual_headroom(Some(h));
+                }
+            }
+            Action::HeadroomDown => {
+                if let Some(h) = self.limits().lowered() {
+                    self.set_manual_headroom(Some(h));
+                }
+            }
             Action::HeadroomAuto => self.set_manual_headroom(None),
             Action::PlayPause => {
                 let now = ctx.input(|i| i.time);
@@ -532,8 +586,16 @@ impl App {
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if ctx.input(|i| i.key_pressed(K::Escape)) {
             // (keys are handled before the menus are drawn, so one open here closes on this Esc)
-            match Back::next(egui::Popup::is_any_open(ctx), self.show_shortcuts, self.show_perf, self.slideshow.is_some(), fullscreen) {
+            match Back::next([
+                (egui::Popup::is_any_open(ctx), Back::Menu),
+                (self.problem.is_some(), Back::Problem),
+                (self.show_shortcuts, Back::Shortcuts),
+                (self.show_perf, Back::Performance),
+                (self.slideshow.is_some(), Back::Slideshow),
+                (fullscreen, Back::Fullscreen),
+            ]) {
                 Back::Menu => {}
+                Back::Problem => self.problem = None,
                 Back::Shortcuts => self.show_shortcuts = false,
                 Back::Performance => self.show_perf = false,
                 Back::Slideshow => self.slideshow = None,
@@ -600,7 +662,12 @@ impl eframe::App for App {
                 }
             });
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| self.view(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
+            let rect = ui.max_rect();
+            self.view(ui);
+            self.problem_notice(&ctx, rect);
+            self.show_hint(&ctx, rect);
+        });
         if self.photo_status() != status {
             ctx.request_repaint(); // the menu bar was drawn before the view changed
         }
@@ -641,14 +708,6 @@ impl App {
             self.slideshow = Some((interval, now));
         }
         ctx.request_repaint_after(std::time::Duration::from_secs_f64((interval - (now - since)).clamp(0.02, interval)));
-    }
-
-    fn headroom_source(&self) -> &'static str {
-        match (self.manual_headroom, self.probe.get()) {
-            (Some(_), _) => "manual",
-            (None, Some(_)) => "from display",
-            (None, None) => "assumed",
-        }
     }
 
     fn output(&self) -> Output {
@@ -695,15 +754,21 @@ impl App {
                 self.item(ui, Action::Actual, has);
                 self.item(ui, Action::ZoomIn, has);
                 self.item(ui, Action::ZoomOut, has);
+                ui.separator();
                 self.item(ui, Action::RotateLeft, has);
                 self.item(ui, Action::RotateRight, has);
                 ui.separator();
                 self.item(ui, Action::Fullscreen, true);
                 self.check_item(ui, Action::Slideshow, self.slideshow.is_some());
+                self.check_item(ui, Action::PlayPause, self.anim_paused.is_none());
+                ui.separator();
                 self.check_item(ui, Action::Info, self.show_info);
+                self.check_item(ui, Action::Performance, self.show_perf);
+                ui.separator();
                 self.check_item(ui, Action::MenuBar, self.show_menu);
                 self.check_item(ui, Action::Toolbar, self.show_toolbar);
                 self.check_item(ui, Action::Gallery, self.show_gallery);
+                ui.separator();
                 ui.menu_button("Gallery Options", |ui| {
                     ui.add(egui::Slider::new(&mut self.thumb_size, 32.0..=256.0).text("Thumbnail size").suffix(" pt").max_decimals(0));
                     ui.checkbox(&mut self.thumb_names, "File names");
@@ -720,9 +785,6 @@ impl App {
                         self.title_tags = Tag::DEFAULT.to_vec();
                     }
                 });
-                ui.separator();
-                self.check_item(ui, Action::PlayPause, self.anim_paused.is_none());
-                self.check_item(ui, Action::Performance, self.show_perf);
             });
             ui.menu_button("Go", |ui| {
                 self.item(ui, Action::Prev, has);
@@ -732,6 +794,7 @@ impl App {
                 self.item(ui, Action::Last, has);
             });
             ui.menu_button("HDR", |ui| self.hdr_menu(ui));
+            ui.menu_button("RAW", |ui| self.raw_menu(ui));
             ui.menu_button("Help", |ui| {
                 self.item(ui, Action::Shortcuts, true);
                 ui.separator();
@@ -739,93 +802,205 @@ impl App {
             });
             // right side: the file and the HDR state, at a glance
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let status = |text: String, hdr: bool| egui::RichText::new(text).color(if hdr { HDR_AMBER } else { Color32::GRAY });
+                let status = |text: &str, hdr: bool| egui::RichText::new(text).color(if hdr { HDR_AMBER } else { Color32::GRAY });
                 let output = self.output();
-                ui.label(status(format!("Display: {}", output.status(self.headroom(), self.headroom_source())), output == Output::Hdr));
-                if let Some(photo) = self.photo_status() {
-                    ui.label(status("·".into(), false));
-                    ui.label(status(format!("Photo: {photo}"), photo == "HDR"));
+                let display = format!("Display: {}", output.status(self.limits()));
+                let photo = self.photo_status().map(|p| (format!("Photo: {p}"), p == "HDR"));
+                let position = has.then(|| format!("{}/{}", self.index + 1, self.files.len()));
+                // in a narrow window, what matters least goes first, rather than run into the menus
+                let (font, gap) = (egui::TextStyle::Body.resolve(ui.style()), ui.spacing().item_spacing.x);
+                let width = |text: &str| ui.painter().layout_no_wrap(text.into(), font.clone(), Color32::GRAY).size().x + gap;
+                let widths = [width(&display), position.as_deref().map_or(0.0, width), photo.as_ref().map_or(0.0, |(t, _)| width(t) + width("·"))];
+                let [show_display, show_position, show_photo] = fitting(ui.available_width(), widths);
+                if show_display {
+                    ui.label(status(&display, output == Output::Hdr));
                 }
-                if has {
-                    let file = format!("{}  {}/{}", self.file_name(), self.index + 1, self.files.len());
-                    ui.add(egui::Label::new(status(file, false)).truncate());
+                if let Some((text, hdr)) = photo.filter(|_| show_photo) {
+                    ui.label(status("·", false));
+                    ui.label(status(&text, hdr));
+                }
+                if let Some(text) = position.filter(|_| show_position) {
+                    ui.label(status(&text, false));
+                    if show_photo && ui.available_width() > 48.0 {
+                        ui.add(egui::Label::new(status(&self.file_name(), false)).truncate());
+                    }
                 }
             });
         });
     }
 
-    /// ImageGlass's toolbar: icon buttons for the common actions (the hover text names each).
+    /// ImageGlass's toolbar: icon buttons for the common actions (the hover text names each), in
+    /// as many rows as the window needs.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let has = !self.files.is_empty();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let mut button = |ui: &mut egui::Ui, icon: &str, a: Action, enabled: bool, on: bool| {
-                let b = egui::Button::new(egui::RichText::new(icon).size(18.0)).selected(on).min_size(Vec2::splat(30.0)).frame_when_inactive(on);
-                let tip = if a.shortcut().is_empty() { a.label().to_string() } else { format!("{}  ({})", a.label(), a.shortcut()) };
-                if ui.add_enabled(enabled, b).on_hover_text(tip).clicked() {
-                    self.queued.push(a);
+        let groups: [&[(Icon, Action, bool, bool)]; 6] = [
+            &[(Icon::Open, Action::Open, true, false)],
+            &[(Icon::Previous, Action::Prev, has, false), (Icon::Next, Action::Next, has, false)],
+            &[(Icon::RotateLeft, Action::RotateLeft, has, false), (Icon::RotateRight, Action::RotateRight, has, false)],
+            &[
+                (Icon::ZoomOut, Action::ZoomOut, has, false),
+                (Icon::ZoomIn, Action::ZoomIn, has, false),
+                (Icon::Fit, Action::Fit, has, self.scale.is_none()),
+                (Icon::Actual, Action::Actual, has, self.scale == Some(1.0)),
+            ],
+            &[(Icon::Info, Action::Info, true, self.show_info), (Icon::Gallery, Action::Gallery, true, self.show_gallery)],
+            &[(Icon::Slideshow, Action::Slideshow, has, self.slideshow.is_some()), (Icon::Fullscreen, Action::Fullscreen, true, false)],
+        ];
+        ui.spacing_mut().item_spacing = Vec2::splat(TOOL_GAP);
+        for row in toolbar_rows(ui.available_width(), &groups.map(<[_]>::len)) {
+            ui.horizontal(|ui| {
+                for (i, group) in groups[row].iter().enumerate() {
+                    if i > 0 {
+                        ui.add(egui::Separator::default().spacing(TOOL_SEPARATOR));
+                    }
+                    for &(icon, action, enabled, on) in *group {
+                        if tool_button(ui, icon, action, enabled, on) {
+                            self.queued.push(action);
+                        }
+                    }
                 }
-            };
-            button(ui, "🗁", Action::Open, true, false);
-            ui.separator();
-            button(ui, "⏴", Action::Prev, has, false);
-            button(ui, "⏵", Action::Next, has, false);
-            ui.separator();
-            button(ui, "⟲", Action::RotateLeft, has, false);
-            button(ui, "⟳", Action::RotateRight, has, false);
-            ui.separator();
-            button(ui, "➖", Action::ZoomOut, has, false);
-            button(ui, "➕", Action::ZoomIn, has, false);
-            button(ui, "⊞", Action::Fit, has, self.scale.is_none());
-            button(ui, "1:1", Action::Actual, has, self.scale == Some(1.0));
-            ui.separator();
-            button(ui, "🎞", Action::Gallery, true, self.show_gallery);
-            button(ui, "▶", Action::Slideshow, has, self.slideshow.is_some());
-            button(ui, "⛶", Action::Fullscreen, true, false);
-            ui.separator();
-            button(ui, "⏱", Action::Performance, true, self.show_perf);
-        });
+            });
+        }
     }
 
+    /// What the display can show, and how much of it to use.
     fn hdr_menu(&mut self, ui: &mut egui::Ui) {
         let hdr = self.presenter.as_ref().is_some_and(|p| p.hdr);
-        ui.label(match self.output() {
-            Output::Hdr => "Output: HDR (scRGB surface)",
-            Output::NoHeadroom => "Output: no HDR headroom (highlights can't go above SDR white)",
-            Output::Sdr => "Output: SDR (no HDR surface offered)",
+        let limits = self.limits();
+        let some = limits.max() >= headroom::SOME;
+        ui.label(match limits.reported {
+            _ if !hdr => "Output is SDR: the system offers no HDR output here".into(),
+            Some(_) if !some => "No HDR headroom: highlights can't go above SDR white".into(),
+            Some(r) => format!("Display can show: {r:.1}× SDR white"),
+            None => "The display doesn't report its headroom".to_string(),
+        });
+        ui.label(egui::RichText::new("Headroom: how much brighter than normal white highlights can be").small().weak());
+        ui.separator();
+        ui.add_enabled_ui(hdr, |ui| {
+            let auto = Limits { manual: None, ..limits };
+            let auto_text = format!("Automatic: {:.1}×{}", auto.value(), if limits.reported.is_some() { "" } else { " (assumed)" });
+            if ui.radio(limits.manual.is_none(), auto_text).clicked() {
+                self.queued.push(Action::HeadroomAuto);
+            }
+            ui.add_enabled_ui(some, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.radio(limits.manual.is_some(), "Manual limit").clicked() && limits.manual.is_none() {
+                        self.set_manual_headroom(Some(limits.value()));
+                    }
+                    if let Some(h) = headroom_slider(ui, limits) {
+                        self.set_manual_headroom(Some(h));
+                    }
+                });
+            });
+            if let Some(m) = limits.over() {
+                let text = format!("Manual limit: {m:.1}× · Using {:.1}×, the most this display can show", limits.value());
+                ui.label(egui::RichText::new(text).small().weak());
+            }
         });
         ui.separator();
-        ui.label("Highlight headroom (peak ÷ SDR white):");
-        let auto = self.manual_headroom.is_none();
-        let auto_text = match self.probe.get() {
-            Some(h) => format!("Automatic: display reports {h:.2}×"),
-            None => format!("Automatic: not reported, using {DEFAULT_HEADROOM}×"),
-        };
-        if ui.radio(auto, auto_text).clicked() {
-            self.queued.push(Action::HeadroomAuto);
-        }
-        let mut manual = self.headroom();
-        ui.horizontal(|ui| {
-            if ui.radio(!auto, "Manual").clicked() && auto {
-                self.manual_headroom = Some(manual);
-            }
-            let slider = egui::Slider::new(&mut manual, 1.0..=100.0).logarithmic(true).suffix("×").max_decimals(2);
-            if ui.add(slider).changed() {
-                self.manual_headroom = Some(manual);
-            }
-        });
-        ui.separator();
-        self.item(ui, Action::HeadroomUp, hdr);
-        self.item(ui, Action::HeadroomDown, hdr);
-        self.item(ui, Action::HeadroomAuto, hdr && !auto);
-        ui.separator();
+        self.item(ui, Action::HeadroomUp, hdr && limits.raised().is_some());
+        self.item(ui, Action::HeadroomDown, hdr && limits.lowered().is_some());
+        self.item(ui, Action::HeadroomAuto, hdr && limits.manual.is_some());
+    }
+
+    /// How camera RAWs are shown.
+    fn raw_menu(&mut self, ui: &mut egui::Ui) {
         self.check_item(ui, Action::RawHdr, self.raw_hdr);
-        ui.label(egui::RichText::new("RAWs: sensor data in HDR, or the camera's SDR preview").small().weak());
+        let note = match self.files.get(self.index) {
+            _ if !self.raw_hdr => "Off: RAWs show the camera's SDR preview.\nTurn it on to use the settings below.",
+            Some(path) if files::is_raw(path) => "Developed from the sensor data",
+            _ => "These settings only affect RAW photos",
+        };
+        ui.label(egui::RichText::new(note).small().weak());
+        ui.separator();
         ui.add_enabled_ui(self.raw_hdr, |ui| {
-            ui.checkbox(&mut self.raw_preview_first, "Show the embedded preview while developing")
+            ui.checkbox(&mut self.raw_preview_first, "Show preview while developing")
                 .on_hover_text("Moving through RAWs, show the camera's quick SDR preview until the HDR develop is ready");
             self.raw_look_ui(ui);
         });
+    }
+
+    /// With nothing open: how to open something, under what went wrong if it did.
+    fn start_screen(&mut self, ui: &mut egui::Ui, view: Rect) {
+        let button = Vec2::new(150.0, 32.0);
+        let gap = 12.0;
+        // side by side, or one above the other in a narrow window
+        let wide = view.width() >= 2.0 * button.x + 3.0 * gap;
+        let cell = button.y + 28.0;
+        let title = view.center() - Vec2::new(0.0, if wide { 60.0 } else { 90.0 });
+        let font = egui::FontId::proportional(18.0);
+        let heading = Rect::from_center_size(title, Vec2::new(view.width() - 2.0 * gap, 24.0));
+        if let Some((path, problem)) = &self.problem {
+            let text = egui::RichText::new(problem.text(path)).font(font.clone()).color(Color32::from_gray(240));
+            ui.put(heading.translate(Vec2::new(0.0, -40.0)), egui::Label::new(text).truncate()).on_hover_text(path.display().to_string());
+        }
+        ui.put(heading, egui::Label::new(egui::RichText::new("Open a photo or folder").font(font).color(Color32::GRAY)).selectable(false));
+        let top = title.y + 28.0;
+        for (i, (text, action)) in [("Open File…", Action::Open), ("Open Folder…", Action::OpenFolder)].into_iter().enumerate() {
+            let i = i as f32;
+            let min = if wide {
+                Pos2::new(view.center().x - button.x - gap / 2.0 + i * (button.x + gap), top)
+            } else {
+                Pos2::new(view.center().x - button.x / 2.0, top + i * cell)
+            };
+            let rect = Rect::from_min_size(min, button);
+            if ui.put(rect, egui::Button::new(text).min_size(button)).clicked() {
+                self.queued.push(action);
+            }
+            let below = rect.center_bottom() + Vec2::new(0.0, 5.0);
+            ui.painter().text(below, Align2::CENTER_TOP, action.shortcut(), egui::FontId::proportional(13.0), Color32::GRAY);
+        }
+    }
+
+    /// Over the open photo: the folder that couldn't be opened instead.
+    fn problem_notice(&mut self, ctx: &egui::Context, view: Rect) {
+        if self.files.is_empty() {
+            return; // (the start screen says it)
+        }
+        let Some((path, problem)) = &self.problem else { return };
+        let (text, full) = (problem.text(path), path.display().to_string());
+        let width = (view.width() - 40.0).clamp(80.0, 440.0);
+        let mut close = false;
+        let mut again = false;
+        let area = egui::Area::new(egui::Id::new("problem")).order(egui::Order::Foreground);
+        area.pivot(Align2::CENTER_TOP).fixed_pos(view.center_top() + Vec2::new(0.0, 12.0)).show(ctx, |ui| {
+            egui::Frame::NONE.fill(OVERLAY_FILL).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(width);
+                let text = egui::RichText::new(text).color(Color32::from_gray(220));
+                ui.add(egui::Label::new(text).truncate()).on_hover_text(full);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    again = ui.button("Open Another Folder…").clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let x = ui.button("✖").on_hover_text("Close  (Esc)");
+                        x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+                        close = x.clicked();
+                    });
+                });
+            });
+        });
+        if again {
+            self.queued.push(Action::OpenFolder);
+        }
+        if close {
+            self.problem = None;
+        }
+    }
+
+    /// The hint, over everything along the bottom of the view.
+    fn show_hint(&mut self, ctx: &egui::Context, view: Rect) {
+        let Some((text, until)) = &self.hint else { return };
+        let left = until - ctx.input(|i| i.time);
+        if left <= 0.0 {
+            self.hint = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("hint")));
+        let width = (view.width() - 40.0).max(80.0);
+        let galley = painter.layout(text.clone(), egui::FontId::proportional(13.0), Color32::from_gray(220), width);
+        let pos = Pos2::new(view.center().x - galley.size().x / 2.0, view.max.y - 20.0 - galley.size().y);
+        overlay_text(&painter, pos, galley);
     }
 
     /// The look of developed RAWs: presets, sliders (applied when let go), switches.
@@ -880,7 +1055,7 @@ impl App {
         egui::Window::new("Keyboard Shortcuts").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             egui::Grid::new("keys").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
                 let rows = [
-                    ("Previous / next", "← →  Backspace Space  PgUp PgDn"),
+                    ("Previous / next", "Left Right  Backspace Space  PgUp PgDn"),
                     ("First / last", "Home  End"),
                     ("Zoom", "Mouse wheel (at cursor)  + −"),
                     ("Fit / 100 %", "0  1  Double-click"),
@@ -888,7 +1063,7 @@ impl App {
                     ("Full screen", "F  F11"),
                     ("Slideshow", "S"),
                     ("Image info", "I"),
-                    ("Menu bar / toolbar / gallery", "M  T  G"),
+                    ("Menu bar / toolbar / gallery", "M  T  G  Right-click"),
                     ("Rotate left / right", "Ctrl+.  Ctrl+/"),
                     ("Highlight headroom", "H  Shift+H  (A = automatic)"),
                     ("Develop RAWs in HDR", "R"),
@@ -957,6 +1132,14 @@ impl App {
     fn view(&mut self, ui: &mut egui::Ui) {
         let view = ui.max_rect();
         let resp = ui.allocate_rect(view, Sense::click_and_drag());
+        let label = if self.files.is_empty() { "No photo open".into() } else { self.file_name() };
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &label));
+        // (the bars can be brought back with all of them hidden)
+        resp.context_menu(|ui| {
+            self.check_item(ui, Action::MenuBar, self.show_menu);
+            self.check_item(ui, Action::Toolbar, self.show_toolbar);
+            self.check_item(ui, Action::Gallery, self.show_gallery);
+        });
         let ppp = ui.ctx().pixels_per_point();
 
         self.shown = None;
@@ -964,7 +1147,7 @@ impl App {
         self.view_status = None;
         if self.files.is_empty() {
             self.request(false);
-            ui.painter().text(view.center(), Align2::CENTER_CENTER, "Open an image with Ctrl+O", egui::FontId::proportional(18.0), Color32::GRAY);
+            self.start_screen(ui, view);
             return;
         }
 
@@ -980,11 +1163,14 @@ impl App {
             let msg = match self.loader.error(self.index) {
                 Some(e) => {
                     self.view_status = Some((true, true));
-                    format!("Can't open {}:\n{e}", self.file_name())
+                    let next = if self.files.len() > 1 { "Press Left or Right for another photo, or Ctrl+O to open a file" } else { "Press Ctrl+O to open another file" };
+                    format!("Can't open {}:\n{e}\n\n{next}", self.file_name())
                 }
                 None => "Loading…".into(),
             };
-            ui.painter().text(view.center(), Align2::CENTER_CENTER, msg, egui::FontId::proportional(18.0), Color32::GRAY);
+            let width = (view.width() - 40.0).max(80.0);
+            let galley = ui.painter().layout(msg, egui::FontId::proportional(18.0), Color32::GRAY, width);
+            ui.painter().galley(view.center() - galley.size() / 2.0, galley, Color32::GRAY);
             self.last = None;
             return;
         };
@@ -1067,7 +1253,7 @@ impl App {
         } else if let Some(status) = self.raw_status {
             let galley = ui.painter().layout_no_wrap(status.into(), egui::FontId::proportional(13.0), Color32::from_gray(220));
             let pos = egui::pos2(view.max.x - 12.0 - galley.size().x, view.min.y + 12.0);
-            overlay_text(ui, pos, galley);
+            overlay_text(ui.painter(), pos, galley);
         }
     }
 
@@ -1098,7 +1284,8 @@ impl App {
                 "{} × {}  {}  {}{}",
                 img.source_width,
                 img.source_height,
-                img.format.to_uppercase(),
+                // (Radiance files are ".hdr": "HDR" here would read as the dynamic range)
+                if img.format == "hdr" { "Radiance".into() } else { img.format.to_uppercase() },
                 img.kind.label(),
                 img.gain.as_ref().map_or(String::new(), |g| format!(", shown at {:.0} %", 100.0 * gainmap::weight(&g.meta, self.effective_headroom())))
             ),
@@ -1119,46 +1306,331 @@ impl App {
                 "display: {}   headroom {:.2}× ({})",
                 self.output().label(),
                 self.headroom(),
-                self.headroom_source()
+                self.limits().source()
             ),
         ];
         let text = lines.join("\n");
         let font = egui::FontId::monospace(13.0);
-        let galley = ui.painter().layout_no_wrap(text, font, Color32::from_gray(220));
+        let galley = ui.painter().layout(text, font, Color32::from_gray(220), (view.width() - 24.0).max(80.0));
         let pos = view.min + Vec2::splat(12.0);
-        overlay_text(ui, pos, galley);
+        overlay_text(ui.painter(), pos, galley);
     }
 }
 
+/// Which of `widths` (most important first) fit together in `available`: the rest are left out
+/// from the first that doesn't.
+fn fitting<const N: usize>(available: f32, widths: [f32; N]) -> [bool; N] {
+    let mut used = 0.0;
+    widths.map(|w| {
+        used += w;
+        used <= available
+    })
+}
+
 /// Text at `pos` over the image, readable on any photo.
-fn overlay_text(ui: &egui::Ui, pos: Pos2, galley: Arc<egui::Galley>) {
+fn overlay_text(painter: &egui::Painter, pos: Pos2, galley: Arc<egui::Galley>) {
     let bg = Rect::from_min_size(pos, galley.size()).expand(8.0);
-    ui.painter().rect_filled(bg, 6.0, OVERLAY_FILL);
-    ui.painter().galley(pos, galley, Color32::WHITE);
+    painter.rect_filled(bg, 6.0, OVERLAY_FILL);
+    painter.galley(pos, galley, Color32::WHITE);
+}
+
+/// The manual limit's slider, up to what the display can show; returns a limit the user picked.
+fn headroom_slider(ui: &mut egui::Ui, limits: Limits) -> Option<f32> {
+    // (a slider rounds its value as it is drawn: rounded already, that isn't taken for a change)
+    let max = ((limits.max() * 100.0).floor() / 100.0).max(headroom::SOME);
+    let shown = ((limits.value() * 100.0).floor() / 100.0).clamp(1.0, max);
+    let mut picked = shown;
+    let slider = egui::Slider::new(&mut picked, 1.0..=max).logarithmic(true).suffix("×").max_decimals(2);
+    let changed = ui.add(slider).changed();
+    (changed && (picked - shown).abs() > 1e-3).then_some(picked)
+}
+
+/// A toolbar button; returns whether it was clicked.
+fn tool_button(ui: &mut egui::Ui, icon: Icon, action: Action, enabled: bool, on: bool) -> bool {
+    let button = egui::Button::new("").selected(on).min_size(Vec2::splat(TOOL)).frame_when_inactive(on);
+    let resp = ui.add_enabled(enabled, button);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, on, action.label()));
+    let color = ui.style().interact_selectable(&resp, on).text_color();
+    icon.paint(ui.painter(), resp.rect, if enabled { color } else { ui.visuals().disable(color) });
+    resp.on_hover_text(format!("{}  ({})", action.label(), action.shortcut())).clicked()
+}
+
+/// The groups of toolbar buttons (`sizes`: buttons in each) that go in each row of `available` width.
+fn toolbar_rows(available: f32, sizes: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut rows = Vec::new();
+    let (mut start, mut used) = (0, 0.0);
+    for (i, &n) in sizes.iter().enumerate() {
+        let group = n as f32 * (TOOL + TOOL_GAP) - TOOL_GAP;
+        let with = used + 2.0 * TOOL_GAP + TOOL_SEPARATOR + group;
+        if i > start && with > available {
+            rows.push(start..i);
+            (start, used) = (i, group);
+        } else {
+            used = if i == start { group } else { with };
+        }
+    }
+    rows.push(start..sizes.len());
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The whole app without a window, worked by its accessible names.
+    struct Ui {
+        ctx: egui::Context,
+        app: App,
+        time: f64,
+        /// Accessible name (or text) and where it is, of everything in the last frame.
+        nodes: Vec<(String, Rect)>,
+        closed: bool,
+    }
+
+    impl Ui {
+        fn new(reported: f32) -> Ui {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+            // (not this computer's display, nor its environment's overrides)
+            app.probe = headroom::Probe::fixed(reported);
+            app.presenter = Some(Presenter::test_hdr());
+            app.manual_headroom = None;
+            app.raw_hdr = false;
+            app.slideshow = None;
+            app.show_perf = false;
+            let mut ui = Ui { ctx, app, time: 0.0, nodes: vec![], closed: false };
+            ui.frames(vec![]);
+            ui
+        }
+
+        /// A frame with `events`, then some for it all to settle.
+        fn frames(&mut self, events: Vec<egui::Event>) {
+            for events in [events, vec![], vec![], vec![]] {
+                self.time += 0.1;
+                let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)));
+                let input = egui::RawInput { screen_rect, time: Some(self.time), events, ..Default::default() };
+                let mut frame = eframe::Frame::_new_kittest();
+                let out = self.ctx.run_ui(input, |ui| eframe::App::ui(&mut self.app, ui, &mut frame));
+                self.closed |= out.viewport_output.values().flat_map(|v| &v.commands).any(|c| *c == egui::ViewportCommand::Close);
+                if let Some(update) = out.platform_output.accesskit_update {
+                    let name = |n: &egui::accesskit::Node| n.label().or(n.value()).map(str::to_string);
+                    let rect = |n: &egui::accesskit::Node| {
+                        n.bounds().map_or(Rect::NOTHING, |b| Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32)))
+                    };
+                    self.nodes = update.nodes.iter().filter_map(|(_, n)| Some((name(n)?, rect(n)))).collect();
+                }
+            }
+        }
+
+        fn find(&self, name: &str) -> Option<Rect> {
+            self.nodes.iter().find(|(n, _)| n.contains(name)).map(|(_, r)| *r)
+        }
+
+        fn click_at(&mut self, pos: Pos2, button: egui::PointerButton) {
+            let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            self.frames(vec![egui::Event::PointerMoved(pos)]);
+            self.frames(vec![press(true)]);
+            self.frames(vec![press(false)]);
+        }
+
+        fn click(&mut self, name: &str) {
+            let rect = self.find(name).unwrap_or_else(|| panic!("no {name:?} in {:?}", self.nodes));
+            self.click_at(rect.center(), egui::PointerButton::Primary);
+        }
+
+        fn key(&mut self, key: K) {
+            self.frames(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        }
+    }
+
+    /// A folder for one test, gone with it.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str, files: &[&str]) -> TestDir {
+            let dir = std::env::temp_dir().join(format!("hdrview-ui-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in files {
+                std::fs::write(dir.join(f), "").unwrap();
+            }
+            TestDir(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ui_controls_have_accessible_names() {
+        let photos = TestDir::new("names", &["one.png", "two.png"]);
+        let mut ui = Ui::new(3.0);
+        for name in ["No photo open", "Open File…", "Open Folder…", "Previous", "Rotate Left", "Fit to Window", "Image Info", "Slideshow", "Full Screen", "HDR", "RAW"] {
+            assert!(ui.find(name).is_some(), "no {name:?} in {:?}", ui.nodes);
+        }
+        ui.app.open(&photos.0);
+        ui.frames(vec![]);
+        assert!(ui.find("one.png").is_some() && ui.find("two.png").is_some(), "{:?}", ui.nodes);
+    }
+
+    #[test]
+    fn ui_folder_problem_keeps_the_photos_open() {
+        let photos = TestDir::new("photos", &["one.png", "two.png", "three.png"]);
+        let empty = TestDir::new("empty", &[]);
+        let mut ui = Ui::new(3.0);
+        ui.app.open(&empty.0);
+        ui.frames(vec![]);
+        assert!(ui.find("No supported photos in").is_some() && ui.find("Open a photo or folder").is_some(), "{:?}", ui.nodes);
+        ui.app.open(&photos.0);
+        ui.frames(vec![]);
+        assert!(ui.find("No supported photos in").is_none(), "opening something clears it");
+        ui.app.go_to(1);
+        (ui.app.scale, ui.app.rotation) = (Some(2.0), 1);
+        ui.app.open(&empty.0);
+        ui.frames(vec![]);
+        assert!(ui.find("No supported photos in").is_some() && ui.find("Open Another Folder…").is_some(), "{:?}", ui.nodes);
+        assert_eq!((ui.app.files.len(), ui.app.index, ui.app.scale, ui.app.rotation), (3, 1, Some(2.0), 1));
+        ui.click("Close");
+        assert!(ui.app.problem.is_none() && !ui.closed);
+        ui.app.open(&empty.0);
+        ui.key(K::Escape);
+        assert!(ui.app.problem.is_none() && !ui.closed, "Esc closes the message first");
+        ui.key(K::Escape);
+        assert!(ui.closed, "then, with nothing left, the app");
+    }
+
+    #[test]
+    fn ui_hdr_menu_keeps_a_limit_above_the_display() {
+        let mut ui = Ui::new(3.0434);
+        ui.app.manual_headroom = Some(4.0);
+        ui.frames(vec![]);
+        assert!(ui.find("Display: HDR 3.0× · Manual limit: 4.0×").is_some(), "{:?}", ui.nodes);
+        ui.click("HDR");
+        assert!(ui.find("Display can show: 3.0× SDR white").is_some(), "{:?}", ui.nodes);
+        assert!(ui.find("Using 3.0×").is_some(), "{:?}", ui.nodes);
+        ui.key(K::H);
+        assert_eq!((ui.app.manual_headroom, ui.app.headroom()), (Some(4.0), 3.0434));
+        ui.key(K::Escape);
+        assert!(ui.find("Display can show").is_none() && !ui.closed, "Esc only closes the menu");
+        ui.key(K::A);
+        ui.key(K::H);
+        assert_eq!(ui.app.manual_headroom, None, "automatic is already all the display can show");
+        ui.app.probe = headroom::Probe::fixed(1.0);
+        ui.app.manual_headroom = Some(4.0);
+        ui.frames(vec![]);
+        ui.click("HDR");
+        assert!(ui.find("No HDR headroom: highlights can't go above SDR white").is_some(), "{:?}", ui.nodes);
+        assert_eq!((ui.app.manual_headroom, ui.app.headroom()), (Some(4.0), 1.0));
+    }
+
+    #[test]
+    fn ui_raw_menu_says_why_it_is_off() {
+        let mut ui = Ui::new(3.0);
+        ui.click("RAW");
+        assert!(ui.find("Develop RAWs in HDR").is_some() && ui.find("Turn it on to use").is_some(), "{:?}", ui.nodes);
+        assert!(ui.find("Show preview while developing").is_some() && ui.find("Camera-like").is_some(), "{:?}", ui.nodes);
+        ui.app.raw_hdr = true;
+        ui.frames(vec![]);
+        assert!(ui.find("These settings only affect RAW photos").is_some(), "{:?}", ui.nodes);
+    }
+
+    #[test]
+    fn ui_hidden_bars_come_back() {
+        let mut ui = Ui::new(3.0);
+        for key in [K::T, K::G, K::M] {
+            ui.key(key);
+        }
+        assert!(!ui.app.show_menu && !ui.app.show_toolbar && !ui.app.show_gallery);
+        assert_eq!(ui.app.hint.as_ref().unwrap().0, "Menu Bar hidden · Press M to show");
+        assert!(ui.find("HDR").is_none());
+        ui.click_at(Pos2::new(60.0, 60.0), egui::PointerButton::Secondary);
+        ui.click("Menu Bar");
+        assert!(ui.app.show_menu && ui.find("HDR").is_some(), "{:?}", ui.nodes);
+        ui.time += HINT_SECONDS;
+        ui.frames(vec![]);
+        assert!(ui.app.hint.is_none());
+    }
+
+    #[test]
+    fn fonts_have_every_shortcut_and_label() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let font = egui::FontId::proportional(13.0);
+        for a in [
+            Action::Open, Action::OpenFolder, Action::Quit, Action::Prev, Action::Next, Action::First, Action::Last, Action::Fit, Action::Actual,
+            Action::ZoomIn, Action::ZoomOut, Action::RotateLeft, Action::RotateRight, Action::HeadroomUp, Action::HeadroomDown, Action::Shortcuts,
+        ] {
+            for text in [a.label(), a.shortcut()] {
+                assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, text)), "{text:?} has characters the font doesn't");
+            }
+        }
+        let missing = |font: &egui::FontId, text: &str| text.chars().filter(|c| !ctx.fonts_mut(|f| f.has_glyph(font, *c))).collect::<String>();
+        // (not ✖ or ☑, nor the monospace font: egui takes all of the font its replacement
+        // character is from as missing)
+        assert_eq!(missing(&font, "×÷·“”…☐⏱−"), "");
+    }
+
+    fn limits(manual: Option<f32>, reported: Option<f32>) -> Limits {
+        Limits { manual, reported }
+    }
+
     #[test]
     fn output_says_hdr_only_with_headroom() {
-        let text = |surface, h, source| Output::new(surface, h).status(h, source);
-        assert_eq!(text(true, 1.0, "from display"), "No HDR headroom");
-        assert_eq!(text(true, 1.04, "manual"), "No HDR headroom (manual)");
-        assert_eq!(text(true, 3.0, "from display"), "HDR 3.0×");
-        assert_eq!(text(true, 4.0, "assumed"), "HDR 4.0× (assumed)");
-        assert_eq!(text(false, 4.0, "assumed"), "SDR");
+        let text = |surface, l: Limits| Output::new(surface, l.value()).status(l);
+        assert_eq!(text(true, limits(None, Some(1.0))), "No HDR headroom");
+        assert_eq!(text(true, limits(Some(4.0), Some(1.0))), "No HDR headroom");
+        assert_eq!(text(true, limits(Some(1.0), Some(3.0))), "No HDR headroom (manual)");
+        assert_eq!(text(true, limits(None, Some(3.0))), "HDR 3.0×");
+        assert_eq!(text(true, limits(Some(2.0), Some(3.0))), "HDR 2.0× (manual)");
+        assert_eq!(text(true, limits(Some(4.0), Some(3.0))), "HDR 3.0× · Manual limit: 4.0×");
+        assert_eq!(text(true, limits(None, None)), "HDR 4.0× (assumed)");
+        assert_eq!(text(false, limits(None, None)), "SDR");
+    }
+
+    #[test]
+    fn drawing_the_headroom_slider_changes_nothing() {
+        for l in [limits(None, Some(3.0434)), limits(Some(4.0), Some(3.0348)), limits(Some(2.713), Some(46.923)), limits(Some(4.0), Some(1.0)), limits(Some(33.333), None)] {
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| assert_eq!(headroom_slider(ui, l), None, "{l:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_wraps_between_groups() {
+        let sizes = [1, 2, 2, 4, 2, 2];
+        assert_eq!(toolbar_rows(1000.0, &sizes), vec![0..6]);
+        assert_eq!(toolbar_rows(384.0, &sizes), vec![0..5, 5..6]);
+        assert_eq!(toolbar_rows(10.0, &sizes).len(), 6); // never an empty row
+    }
+
+    #[test]
+    fn hidden_bars_say_how_to_come_back() {
+        assert_eq!(bar_hint(Action::MenuBar, false, false).unwrap(), "Menu Bar hidden · Press M to show");
+        assert_eq!(bar_hint(Action::Gallery, true, false), None);
+        assert!(bar_hint(Action::Toolbar, true, true).unwrap().contains("outside full screen"));
+    }
+
+    #[test]
+    fn narrow_windows_drop_the_least_important_status_first() {
+        let widths = [150.0, 40.0, 100.0];
+        assert_eq!(fitting(300.0, widths), [true, true, true]);
+        assert_eq!(fitting(200.0, widths), [true, true, false]);
+        assert_eq!(fitting(160.0, widths), [true, false, false]);
+        assert_eq!(fitting(100.0, widths), [false, false, false]);
     }
 
     #[test]
     fn esc_goes_back_one_step_at_a_time() {
-        assert_eq!(Back::next(true, true, true, true, true), Back::Menu);
-        assert_eq!(Back::next(false, true, true, true, true), Back::Shortcuts);
-        assert_eq!(Back::next(false, false, true, true, true), Back::Performance);
-        assert_eq!(Back::next(false, false, false, true, true), Back::Slideshow);
-        assert_eq!(Back::next(false, false, false, false, true), Back::Fullscreen);
-        assert_eq!(Back::next(false, false, false, false, false), Back::Quit);
+        let order = [Back::Menu, Back::Problem, Back::Shortcuts, Back::Performance, Back::Slideshow, Back::Fullscreen];
+        for first in 0..order.len() {
+            assert_eq!(Back::next(std::array::from_fn(|i| (i >= first, order[i]))), order[first]);
+        }
+        assert_eq!(Back::next(order.map(|b| (false, b))), Back::Quit);
     }
 
     /// A menu is still seen as open at the start of the frame whose Esc closes it.

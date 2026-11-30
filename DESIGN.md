@@ -162,7 +162,7 @@ The app sets egui's weak text to `text` instead of 60% of normal text, which was
 
 ### Hierarchy
 - **Display** (28px): the latest load time and current memory use in the performance panel.
-- **Headline** (18px): empty, loading and error messages. Toolbar icons and egui headings are also this size.
+- **Headline** (18px): empty, loading and error messages. egui headings are also this size.
 - **Title** (16px): the performance panel title.
 - **Body** (13px): menus, controls, tables and most labels.
 - **Label** (11px): gallery file names and graph labels.
@@ -177,7 +177,7 @@ The app sets egui's weak text to `text` instead of 60% of normal text, which was
 The image area fills the space left by the menu bar and toolbar at the top and the gallery at the bottom. Each panel can be turned off, and all three are hidden in full screen. The gallery also hides when no files are open.
 
 - **Window:** requests 1400 × 900 logical points and starts maximized. There are no responsive breakpoints.
-- **Spacing:** egui's default gap is 8px across and 3px down. Toolbar items are 2px apart, and top and bottom panels have 8px × 2px inner margins.
+- **Spacing:** egui's default gap is 8px across and 3px down. Toolbar buttons and rows are 2px apart, and top and bottom panels have 8px × 2px inner margins.
 - **Gallery:** a horizontal strip that centres the current image when it changes. Thumbnails default to 70px and can be set from 32 to 256px, with 4px padding. File names add 16px to the tile height.
 - **Image info:** text starts 12px from the image area's top-left corner. Its background extends 8px beyond the text.
 - **Performance panel:** covers the bottom half of the window, including the gallery when it's visible. It has 12px padding and two columns: load times and memory.
@@ -198,7 +198,7 @@ Docked panels, gallery tiles, image info and the performance panel have no shado
 
 Corners are small. Controls use 2px, increasing to 3px on hover. Gallery highlights and the memory graph use 4px, while menus, windows and the image info background use 6px. Thumbnail placeholders are a 2px exception. The photo, docked panels and performance panel have square corners.
 
-Thumbnails keep their aspect ratio inside a square area and aren't cropped. Toolbar icons are text symbols, apart from the `1:1` label; there's no custom icon set.
+Thumbnails keep their aspect ratio inside a square area and aren't cropped. Toolbar icons are drawn in `src/icons.rs` with 1.5px lines on an 18px square, apart from the `1:1` label. Use the same style for new icons, not font symbols.
 
 ## Components
 
@@ -211,19 +211,20 @@ Standard buttons are compact and use egui's styling.
 - **Disabled:** faded by egui (`disabled_alpha` 0.5).
 
 ### Toolbar Buttons
-Compact icon buttons with 18px symbols and a minimum size of 30px × 30px.
+Compact buttons with 18px drawn icons and a minimum size of 30px × 30px. In narrow windows, the toolbar wraps between groups.
 - **Default:** no frame unless selected; egui adds interaction styling.
-- **Selected:** Selection Blue background with Selection Ice text. Used for active states such as Fit, 100 %, Gallery, Slideshow and Performance.
+- **Selected:** Selection Blue background with Selection Ice text. Used for active states such as Fit, 100 %, Image Info, Gallery and Slideshow.
+- **Groups:** open; previous and next; rotate; zoom; image info and gallery; slideshow and full screen. Performance is in the View menu and on F8.
 - **Tooltip:** gives the command and its shortcut. Keep this for symbol-only buttons.
 
 ### Navigation
-The menu bar has File, View, Go, HDR and Help menus. Menu items show their shortcuts on the right, and shared on/off commands use ☑ or ☐. Menus use egui's compact style, with transparent default buttons and no button borders. The right side shows the file and position (shortened if needed), then separate statuses such as `Photo: SDR` and `Display: HDR 3.0×`. At about 1.0×, the display status is `No HDR headroom`. Manual and assumed values are labelled. Esc goes back one step at a time (menu, shortcuts, performance panel, slideshow, full screen), then quits.
+The menu bar has File, View, Go, HDR, RAW and Help menus. HDR covers what the display can show and the headroom limit; RAW covers how RAW photos are developed. Right-click the image area to show or hide bars. Menu items show their shortcuts on the right, and shared on/off commands use ☑ or ☐. Menus use egui's compact style, with transparent default buttons and no button borders. View menu groups have up to four items. The right side shows the file name, position, then separate statuses such as `Photo: SDR` and `Display: HDR 3.0×`. At about 1.0×, the display status is `No HDR headroom`. Manual and assumed values are labelled. If a manual limit is higher than the display's, both appear: `Display: HDR 3.0× · Manual limit: 4.0×`. In narrow windows, the file name is shortened and then hidden, followed by the photo status, position and display status, so they never overlap the menus. Esc goes back one step at a time (menu, folder message, shortcuts, performance panel, slideshow, full screen), then quits.
 
 ### Inputs / Fields
-Sliders, checkboxes, radio buttons and selectable labels use egui's styling. The headroom slider is logarithmic. RAW sliders update their value while dragged, but the image is developed again only when the slider is released. Clicks and keyboard changes apply straight away. Explanations use tooltips or small, weak text.
+Sliders, checkboxes, radio buttons and selectable labels use egui's styling. The headroom slider is logarithmic and stops at the display's reported headroom. Opening the menu never changes the saved limit. RAW sliders update their value while dragged, but the image is developed again only when the slider is released. Clicks and keyboard changes apply straight away. Explanations use tooltips or small, weak text.
 
 ### Gallery Tiles
-Each tile shows the whole thumbnail and, if enabled, a centred one-line file name that shortens with `…`. Hovering shows the full name.
+Each tile shows the whole thumbnail and, if enabled, a centred one-line file name that shortens with `…`. Hovering shows the full name, and keyboard focus adds a 2px white outline. Tiles have accessible names.
 - **Current:** Selection Blue background. The file name uses Selection Ice.
 - **Hover:** Control Hover background, unless it's the current image.
 - **Loading:** an inset Placeholder Grey square.
@@ -238,8 +239,17 @@ While an SDR preview stands in for an HDR RAW, the top-right corner shows `SDR p
 ### Performance Panel
 A flat panel with large load-time and memory figures, small tables and a 60-second memory graph. RAM and swap are stacked, with a 1.5px white line for their total. Their labels use the same colours as the graph. The layout was made to match the panel in the owner's ImageGlass build, so keep the two easy to compare.
 
-### Empty, Loading and Error Messages
-Centred 18px Status Grey text on black: `Open an image with Ctrl+O`, `Loading…`, or `Can't open <file>:` followed by the reason. Error messages don't use a separate error colour.
+### Start Screen
+`Open a photo or folder` appears above **Open File…** and **Open Folder…** buttons (150px × 32px), with shortcuts below. The buttons stack in narrow windows. Folder problems appear above in `text-hover`. Don't mention drag and drop, because winit doesn't support it on Wayland.
+
+### Folder Message
+If photos are already open, a folder problem appears at the top centre on Performance Ground, with **Open Another Folder…** and a close button. The current photo and view stay as they are. Hovering over the message shows the full path.
+
+### Hints
+When a bar is hidden, a message such as `Menu Bar hidden · Press M to show` appears at the bottom centre for 4 seconds, with the same background as image info.
+
+### Loading and Error Messages
+Centred 18px Status Grey text on black: `Loading…`, or `Can't open <file>:` with the reason and what to do next. Error messages don't use a separate error colour. Use words such as `Left` for arrow keys, because the interface font has no arrow symbols.
 
 ### Motion
 The app doesn't define its own interface transitions. egui handles interface animation, with a default `animation_time` of 0.2 seconds. Slideshow timing and animated image playback are viewing features, not interface motion.

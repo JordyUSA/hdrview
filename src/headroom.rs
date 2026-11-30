@@ -19,8 +19,71 @@ impl Probe {
         (v.is_finite() && v >= 1.0).then_some(v)
     }
 
+    /// One that always reports `v`, for tests.
+    #[cfg(test)]
+    pub(crate) fn fixed(v: f32) -> Probe {
+        let p = Probe::default();
+        p.set(v);
+        p
+    }
+
     fn set(&self, v: f32) {
         self.0.store(v.to_bits(), Ordering::Release);
+    }
+}
+
+/// Display headroom until the compositor reports one.
+pub const ASSUMED: f32 = 4.0;
+/// Less than this reads as 1.0×: none.
+pub const SOME: f32 = 1.05;
+/// The most a manual limit can be.
+pub const MAX: f32 = 100.0;
+
+/// The headroom to use: the user's limit, but never more than the display reports. (Telling the
+/// compositor of more makes it darken the whole window, SDR photos and controls too, to fit.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// The user's limit, kept as set even while the display's is lower (`None`: automatic).
+    pub manual: Option<f32>,
+    pub reported: Option<f32>,
+}
+
+impl Limits {
+    pub fn value(self) -> f32 {
+        match (self.manual, self.reported) {
+            (Some(m), Some(r)) => m.min(r),
+            (m, r) => m.or(r).unwrap_or(ASSUMED),
+        }
+    }
+
+    /// The manual limit, when the display's is lower and used instead.
+    pub fn over(self) -> Option<f32> {
+        self.manual.filter(|m| self.reported.is_some_and(|r| *m > r))
+    }
+
+    /// The most the manual limit can be set to now.
+    pub fn max(self) -> f32 {
+        self.reported.unwrap_or(MAX).clamp(1.0, MAX)
+    }
+
+    /// The manual limit a step up (`None`: already all the display can show).
+    pub fn raised(self) -> Option<f32> {
+        (self.value() < self.max()).then(|| (self.value() * 1.25).min(self.max()))
+    }
+
+    /// The manual limit a step down (`None`: there is no headroom to lower).
+    pub fn lowered(self) -> Option<f32> {
+        (self.value() > 1.0).then(|| (self.value() / 1.25).max(1.0))
+    }
+
+    /// Where [`Limits::value`] is from.
+    pub fn source(self) -> String {
+        match (self.manual, self.reported) {
+            _ if self.over().is_some() => format!("display limit; manual {:.2}×", self.manual.unwrap_or_default()),
+            (Some(_), _) => "manual".into(),
+            (None, Some(_)) => "from display".into(),
+            (None, None) => "assumed".into(),
+        }
     }
 }
 
@@ -183,6 +246,35 @@ mod tests {
         assert_eq!(headroom(80, 80, None), Some(1.0)); // SDR output
         assert_eq!(headroom(610, 0, None), None);
         assert_eq!(headroom(100, 203, None), Some(1.0)); // never below SDR white
+    }
+
+    #[test]
+    fn manual_limit_never_exceeds_the_display() {
+        let l = |manual, reported| Limits { manual, reported };
+        // below, at and above what the display reports
+        assert_eq!((l(Some(2.0), Some(3.0)).value(), l(Some(2.0), Some(3.0)).over()), (2.0, None));
+        assert_eq!((l(Some(3.0), Some(3.0)).value(), l(Some(3.0), Some(3.0)).over()), (3.0, None));
+        assert_eq!((l(Some(4.0), Some(3.0)).value(), l(Some(4.0), Some(3.0)).over()), (3.0, Some(4.0)));
+        // the saved limit comes back as the display's rises
+        assert_eq!(l(Some(4.0), Some(1.0)).value(), 1.0);
+        assert_eq!(l(Some(4.0), Some(10.0)).value(), 4.0);
+        // automatic, and nothing reported
+        assert_eq!(l(None, Some(3.0)).value(), 3.0);
+        assert_eq!(l(Some(6.0), None).value(), 6.0);
+        assert_eq!(l(None, None).value(), ASSUMED);
+        assert_eq!(l(Some(4.0), Some(3.0)).source(), "display limit; manual 4.00×");
+    }
+
+    #[test]
+    fn steps_stay_within_the_display_and_keep_a_higher_limit() {
+        let l = |manual, reported| Limits { manual, reported };
+        assert_eq!(l(Some(2.0), Some(3.0)).raised(), Some(2.5));
+        assert_eq!(l(Some(2.8), Some(3.0)).raised(), Some(3.0));
+        assert_eq!(l(None, Some(3.0)).raised(), None);
+        assert_eq!(l(Some(4.0), Some(3.0)).raised(), None); // 4 stays saved
+        assert_eq!(l(Some(4.0), Some(1.0)).lowered(), None); // here too
+        assert_eq!(l(None, Some(2.5)).lowered(), Some(2.0));
+        assert_eq!(l(None, None).raised(), Some(5.0));
     }
 
     #[test]
