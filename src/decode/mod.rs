@@ -136,6 +136,46 @@ fn space_name(m: &[[f32; 3]; 3]) -> &'static str {
 }
 
 impl HdrImage {
+    /// The brightest value the image reaches on a display with `headroom` (for a gain map image
+    /// at most: its brightest base value with the largest gain).
+    fn peak_at(&self, headroom: f32) -> f32 {
+        let Some(g) = &self.gain else { return self.peak };
+        let (m, w) = (&g.meta, gainmap::weight(&g.meta, headroom));
+        (0..3).map(|c| (self.peak + m.base_offset[c]) * (m.max[c].max(m.min[c]) * w).exp2() - m.alternate_offset[c]).fold(0.0, f32::max)
+    }
+
+    /// How far below `headroom` the highlight roll-off starts: 0 (no roll-off) for an SDR image
+    /// or one that fits, else as much as the image goes over, up to a fifth of the headroom.
+    /// Growing from 0, it doesn't make highlights jump as the headroom passes the image's peak.
+    pub fn roll_off_room(&self, headroom: f32) -> f32 {
+        if self.kind == HdrKind::Sdr || !(headroom.is_finite() && headroom >= 1.0) {
+            return 0.0;
+        }
+        (self.peak_at(headroom) - headroom).clamp(0.0, 0.2 * headroom)
+    }
+
+    /// A one-row image of `pixels`, for tests.
+    #[cfg(test)]
+    pub(crate) fn test_row(kind: HdrKind, pixels: &[[f32; 3]]) -> HdrImage {
+        let w = pixels.len() as u32;
+        HdrImage {
+            width: w,
+            height: 1,
+            rgba: pixels.iter().flat_map(|p| [p[0], p[1], p[2], 1.0]).map(|v| half::f16::from_f32(v).to_bits()).collect(),
+            gain: None,
+            animation: None,
+            to_srgb: lightcraft_color::Mat3::IDENTITY.to_f32(),
+            kind,
+            format: "png",
+            source_width: w,
+            source_height: 1,
+            peak: pixels.iter().flatten().copied().fold(0.0, f32::max),
+            decode_ms: 0.0,
+            space: "sRGB",
+            file: FileMeta::default(),
+        }
+    }
+
     pub fn bytes(&self) -> usize {
         self.rgba.len() * 2 + self.gain.as_ref().map_or(0, |g| g.data.len()) + self.animation.as_ref().map_or(0, Animation::bytes)
     }
@@ -409,6 +449,28 @@ mod tests {
         assert_eq!(stored_box(&t, 6), (1000, 2000));
         let t = DecodeTarget { fit: None, max_side: 8192, raw_hdr: None };
         assert_eq!(stored_box(&t, 1), (8192, 8192));
+    }
+
+    #[test]
+    fn roll_off_starts_smoothly_and_only_when_needed() {
+        let sdr = HdrImage::test_row(HdrKind::Sdr, &[[1.0; 3]]);
+        assert_eq!(sdr.roll_off_room(1.0), 0.0);
+        let hdr = HdrImage::test_row(HdrKind::Pq, &[[4.0; 3]]);
+        assert_eq!(hdr.roll_off_room(5.0), 0.0);
+        assert_eq!(hdr.roll_off_room(4.0), 0.0);
+        assert!((hdr.roll_off_room(3.99) - 0.01).abs() < 1e-5);
+        assert!((hdr.roll_off_room(2.0) - 0.4).abs() < 1e-6);
+        assert_eq!(hdr.roll_off_room(0.0), 0.0); // unknown headroom
+    }
+
+    #[test]
+    fn gain_map_roll_off_counts_the_gain() {
+        let meta = GainMapMeta { max: [3.0; 3], alternate_headroom: 2.0, ..Default::default() };
+        let mut img = HdrImage::test_row(HdrKind::GainMap { alternate: 4.0 }, &[[1.0; 3]]);
+        img.gain = Some(GainTexture { width: 1, height: 1, channels: 1, data: vec![255], meta });
+        assert!(img.roll_off_room(1.0) < 0.02, "the SDR base fits");
+        assert!((img.roll_off_room(4.0) - 0.8).abs() < 1e-5, "8x doesn't fit in 4x");
+        assert_eq!(img.roll_off_room(16.0), 0.0);
     }
 
     #[test]

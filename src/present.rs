@@ -17,7 +17,7 @@ const SHADER: &str = r"
 // image is shown rotated by; uv: the rectangle shown, in the rotated image (min, max).
 // The gain map (ISO 21496-1, log2 gains): gain.x = 1 when present, gain.yz = base / alternate
 // headroom (log2), gain.w = 1 for a single-channel map (R8); m0..m2: base primaries → sRGB
-// rows, applied after the gain.
+// rows, applied after the gain. gmin.w: how far below the headroom the roll-off starts (0: none).
 struct Params {
     misc: vec4<f32>, uv: vec4<f32>,
     gmin: vec4<f32>, gmax: vec4<f32>, ginv_gamma: vec4<f32>, goff_base: vec4<f32>, goff_alt: vec4<f32>,
@@ -56,9 +56,9 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VOut {
 
 fn roll_off(c: vec3<f32>, h: f32) -> vec3<f32> {
     let m = max(c.r, max(c.g, c.b));
-    let knee = 0.8 * h;
-    if (h >= 1.0 && m > knee) {
-        let room = h - knee;
+    let room = params.gmin.w;
+    let knee = h - room;
+    if (room > 0.0 && m > knee) {
         let mapped = knee + room * (1.0 - exp(-(m - knee) / room));
         return c * (mapped / m);
     }
@@ -316,6 +316,7 @@ fn params(img: &HdrImage, headroom: f32, sdr: bool, encode_srgb: bool, uv: [f32;
     let flag = |b: bool| if b { 1.0f32 } else { 0.0 };
     let v3 = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
     let m = img.to_srgb;
+    let room = img.roll_off_room(if sdr { 1.0 } else { headroom });
     let (gmin, gmax, ginv, gob, goa, gain) = match &img.gain {
         Some(g) => {
             let mt = &g.meta;
@@ -327,7 +328,7 @@ fn params(img: &HdrImage, headroom: f32, sdr: bool, encode_srgb: bool, uv: [f32;
     let rows = [
         [headroom, flag(sdr), flag(encode_srgb), f32::from(rotation % 4)],
         uv,
-        v3(gmin, 0.0),
+        v3(gmin, room),
         v3(gmax, 0.0),
         v3(ginv, 0.0),
         v3(gob, 0.0),
@@ -504,10 +505,10 @@ mod tests {
         lightcraft_codecs::gainmap::apply(&mut cpu, w, h, &gain, &meta, crate::decode::gainmap::weight(&meta, headroom)).unwrap();
         for (i, (g, c)) in gpu.iter().zip(&cpu).enumerate() {
             let c = crate::decode::hdr_tf::mat_apply(&to_srgb, *c).map(|v| v.max(0.0));
-            // the roll-off eases pixels whose brightest channel passes 0.8 × headroom, scaling all
+            // the roll-off eases pixels whose brightest channel passes its start, scaling all
             // three alike (hue kept): compare those by their ratios, the rest exactly
             let m = c[0].max(c[1]).max(c[2]);
-            if m < 0.8 * headroom {
+            if m < headroom - img.roll_off_room(headroom) {
                 for k in 0..3 {
                     assert!((g[k] - c[k]).abs() <= 2e-3 + c[k] * 2e-3, "pixel {i} ch {k}: gpu {g:?} cpu {c:?}");
                 }
@@ -520,6 +521,22 @@ mod tests {
         let sdr = render(&img, 1.0).unwrap();
         let grey = crate::decode::hdr_tf::mat_apply(&to_srgb, img_base(&img, 1));
         assert!((0..3).all(|k| (sdr[1][k] - grey[k]).abs() < 2e-3), "{:?} vs {grey:?}", sdr[1]);
+    }
+
+    #[test]
+    fn gpu_keeps_what_fits_and_rolls_off_what_does_not() {
+        let sdr = HdrImage::test_row(HdrKind::Sdr, &[[1.0; 3], [0.9; 3]]);
+        let Some(px) = render(&sdr, 1.0) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        assert!((px[0][0] - 1.0).abs() < 1e-3 && (px[1][0] - 0.9).abs() < 1e-3, "SDR changed: {px:?}");
+        let hdr = HdrImage::test_row(HdrKind::Pq, &[[4.0; 3], [3.0; 3], [0.5; 3]]);
+        let fits = render(&hdr, 4.0).unwrap();
+        assert!((fits[0][0] - 4.0).abs() < 4e-3 && (fits[1][0] - 3.0).abs() < 4e-3, "{fits:?}");
+        let over = render(&hdr, 2.0).unwrap();
+        assert!(over[0][0] <= 2.0 && over[0][0] > over[1][0] && over[1][0] > 1.6, "{over:?}");
+        assert!((over[2][0] - 0.5).abs() < 1e-3, "{over:?}");
     }
 
     fn img_base(img: &HdrImage, i: usize) -> [f32; 3] {

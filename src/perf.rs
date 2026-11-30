@@ -131,6 +131,8 @@ impl Perf {
         let mut open = true;
         egui::Area::new(egui::Id::new("perf")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
             egui::Frame::NONE.fill(Color32::from_gray(18)).inner_margin(12.0).show(ui, |ui| {
+                // values stand out from their (weak) headings
+                ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(180);
                 let inner = rect.size() - Vec2::splat(24.0);
                 ui.set_min_size(inner);
                 ui.set_max_size(inner);

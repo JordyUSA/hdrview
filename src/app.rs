@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, Key as K, Pos2, Rect, Sense, Vec2};
 
-use crate::decode::{DecodeTarget, HdrImage, RawLook, gainmap};
+use crate::decode::{DecodeTarget, HdrImage, HdrKind, RawLook, gainmap};
 use crate::files;
 use crate::gallery::Gallery;
 use crate::headroom;
@@ -24,6 +24,71 @@ const PREFETCH: usize = 2;
 const SLIDESHOW_SECONDS: f64 = 4.0;
 /// Display headroom (scRGB peak / SDR white) until the compositor reports one.
 const DEFAULT_HEADROOM: f32 = 4.0;
+
+/// Behind text over the image: opaque, as an HDR highlight outshines the text through any scrim.
+const OVERLAY_FILL: Color32 = Color32::from_gray(18);
+/// The HDR status colour.
+const HDR_AMBER: Color32 = Color32::from_rgb(255, 200, 80);
+
+/// What the window's output can show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Output {
+    /// No HDR surface.
+    Sdr,
+    /// An HDR surface, but nothing above SDR white to show highlights with.
+    NoHeadroom,
+    Hdr,
+}
+
+impl Output {
+    /// (A headroom that reads as 1.0× is none.)
+    fn new(hdr_surface: bool, headroom: f32) -> Output {
+        match hdr_surface {
+            false => Output::Sdr,
+            true if headroom < 1.05 => Output::NoHeadroom,
+            true => Output::Hdr,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Output::Sdr => "SDR",
+            Output::NoHeadroom => "No HDR headroom",
+            Output::Hdr => "HDR",
+        }
+    }
+
+    /// The menu bar's text: with the headroom, and where it's from unless the display reports it.
+    fn status(self, headroom: f32, source: &str) -> String {
+        let note = if source == "from display" { String::new() } else { format!(" ({source})") };
+        match self {
+            Output::Sdr => self.label().into(),
+            Output::NoHeadroom => format!("{}{note}", self.label()),
+            Output::Hdr => format!("{} {headroom:.1}×{note}", self.label()),
+        }
+    }
+}
+
+/// What Esc does: one step back at a time, quitting only when there is nothing to leave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Back {
+    /// (egui closes the menu itself.)
+    Menu,
+    Shortcuts,
+    Performance,
+    Slideshow,
+    Fullscreen,
+    Quit,
+}
+
+impl Back {
+    fn next(menu: bool, shortcuts: bool, performance: bool, slideshow: bool, fullscreen: bool) -> Back {
+        [(menu, Back::Menu), (shortcuts, Back::Shortcuts), (performance, Back::Performance), (slideshow, Back::Slideshow), (fullscreen, Back::Fullscreen)]
+            .into_iter()
+            .find_map(|(open, back)| open.then_some(back))
+            .unwrap_or(Back::Quit)
+    }
+}
 
 /// Everything the menu bar and the keyboard can do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +257,8 @@ pub struct App {
     rotation: u8,
     /// What the view last showed: the image, its frame, the zoom (for the title).
     shown: Option<(Arc<HdrImage>, usize, f32)>,
+    /// Why a RAW's SDR preview is on screen in HDR develop mode (`None`: it isn't).
+    raw_status: Option<&'static str>,
     show_shortcuts: bool,
     /// Load times and memory, for comparing with ImageGlass.
     perf: Perf,
@@ -217,7 +284,10 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut visuals = egui::Visuals::dark();
+        // (egui's own, text at 60 %, is too faint to read on the panels)
+        visuals.weak_text_color = Some(Color32::from_gray(140));
+        cc.egui_ctx.set_visuals(visuals);
         let presenter = Presenter::new(cc.wgpu_render_state.as_ref());
         let saved = Settings::load();
         // the environment overrides the saved settings for this run
@@ -246,6 +316,7 @@ impl App {
             gallery: Gallery::new(&cc.egui_ctx),
             rotation: 0,
             shown: None,
+            raw_status: None,
             show_shortcuts: false,
             perf: Perf::new(),
             show_perf: std::env::var("HDRVIEW_PERF").is_ok_and(|v| v == "1"),
@@ -460,12 +531,14 @@ impl App {
         }
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if ctx.input(|i| i.key_pressed(K::Escape)) {
-            if self.show_shortcuts {
-                self.show_shortcuts = false;
-            } else if fullscreen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            // (keys are handled before the menus are drawn, so one open here closes on this Esc)
+            match Back::next(egui::Popup::is_any_open(ctx), self.show_shortcuts, self.show_perf, self.slideshow.is_some(), fullscreen) {
+                Back::Menu => {}
+                Back::Shortcuts => self.show_shortcuts = false,
+                Back::Performance => self.show_perf = false,
+                Back::Slideshow => self.slideshow = None,
+                Back::Fullscreen => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false)),
+                Back::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }
         }
         for a in ctx.input(Action::pressed) {
@@ -512,6 +585,7 @@ impl eframe::App for App {
         egui_wgpu::set_hdr_metadata(Some(egui_wgpu::HdrMetadata::srgb_with_headroom(self.headroom())));
 
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let status = self.photo_status();
         if self.show_menu && !fullscreen {
             egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         }
@@ -527,6 +601,9 @@ impl eframe::App for App {
             });
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| self.view(ui));
+        if self.photo_status() != status {
+            ctx.request_repaint(); // the menu bar was drawn before the view changed
+        }
         if let Some((complete, failed)) = self.view_status {
             self.perf.shown(complete, failed);
         }
@@ -572,6 +649,20 @@ impl App {
             (None, Some(_)) => "from display",
             (None, None) => "assumed",
         }
+    }
+
+    fn output(&self) -> Output {
+        Output::new(self.presenter.as_ref().is_some_and(|p| p.hdr), self.headroom())
+    }
+
+    /// The dynamic range of the photo on screen (`None`: there is none).
+    fn photo_status(&self) -> Option<&'static str> {
+        let (img, _, _) = self.shown.as_ref()?;
+        Some(match img.kind {
+            HdrKind::Sdr if img.format == "raw" => "SDR preview",
+            HdrKind::Sdr => "SDR",
+            _ => "HDR",
+        })
     }
 
     /// A menu entry for `a`: picked actions run after the frame's UI.
@@ -648,11 +739,16 @@ impl App {
             });
             // right side: the file and the HDR state, at a glance
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hdr = self.presenter.as_ref().is_some_and(|p| p.hdr);
-                let badge = if hdr { format!("HDR {:.1}×", self.headroom()) } else { "SDR".into() };
-                ui.label(egui::RichText::new(badge).color(if hdr { Color32::from_rgb(255, 200, 80) } else { Color32::GRAY }));
+                let status = |text: String, hdr: bool| egui::RichText::new(text).color(if hdr { HDR_AMBER } else { Color32::GRAY });
+                let output = self.output();
+                ui.label(status(format!("Display: {}", output.status(self.headroom(), self.headroom_source())), output == Output::Hdr));
+                if let Some(photo) = self.photo_status() {
+                    ui.label(status("·".into(), false));
+                    ui.label(status(format!("Photo: {photo}"), photo == "HDR"));
+                }
                 if has {
-                    ui.label(egui::RichText::new(format!("{}  {}/{}", self.file_name(), self.index + 1, self.files.len())).color(Color32::GRAY));
+                    let file = format!("{}  {}/{}", self.file_name(), self.index + 1, self.files.len());
+                    ui.add(egui::Label::new(status(file, false)).truncate());
                 }
             });
         });
@@ -693,7 +789,11 @@ impl App {
 
     fn hdr_menu(&mut self, ui: &mut egui::Ui) {
         let hdr = self.presenter.as_ref().is_some_and(|p| p.hdr);
-        ui.label(if hdr { "Output: HDR (scRGB surface)" } else { "Output: SDR (no HDR surface offered)" });
+        ui.label(match self.output() {
+            Output::Hdr => "Output: HDR (scRGB surface)",
+            Output::NoHeadroom => "Output: no HDR headroom (highlights can't go above SDR white)",
+            Output::Sdr => "Output: SDR (no HDR surface offered)",
+        });
         ui.separator();
         ui.label("Highlight headroom (peak ÷ SDR white):");
         let auto = self.manual_headroom.is_none();
@@ -785,7 +885,7 @@ impl App {
                     ("Zoom", "Mouse wheel (at cursor)  + −"),
                     ("Fit / 100 %", "0  1  Double-click"),
                     ("Pan", "Drag"),
-                    ("Full screen", "F  F11  (Esc leaves)"),
+                    ("Full screen", "F  F11"),
                     ("Slideshow", "S"),
                     ("Image info", "I"),
                     ("Menu bar / toolbar / gallery", "M  T  G"),
@@ -796,7 +896,8 @@ impl App {
                     ("Play / pause animation", "P"),
                     ("Performance metrics", "F8"),
                     ("Open file / folder", "Ctrl+O  Ctrl+Shift+O"),
-                    ("Quit", "Q  Esc"),
+                    ("Go back one step, then quit", "Esc"),
+                    ("Quit", "Q"),
                 ];
                 for (what, keys) in rows {
                     ui.label(what);
@@ -859,6 +960,7 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
 
         self.shown = None;
+        self.raw_status = None;
         self.view_status = None;
         if self.files.is_empty() {
             self.request(false);
@@ -934,6 +1036,12 @@ impl App {
         let Some((id, img)) = full.clone().or_else(|| fit.clone()).or_else(|| preview.clone()) else { return };
         let frame = self.animation_frame(ui.ctx(), &img);
         self.shown = Some((img.clone(), frame, s));
+        // a RAW's SDR preview, on screen only until its HDR develop is ready
+        let temporary = preview.is_some() || self.loader.is_stale(if full.is_some() { full_key } else { fit_key });
+        if self.raw_hdr && img.format == "raw" && img.kind == HdrKind::Sdr && temporary {
+            let failed = self.loader.error(self.index).is_some();
+            self.raw_status = Some(if failed { "SDR preview · HDR developing failed" } else { "SDR preview · developing HDR…" });
+        }
         self.view_status = Some((preview.is_none() && !(need_full && full.is_none()), false));
         if visible.width() > 0.0 && visible.height() > 0.0 {
             let uv = [
@@ -950,14 +1058,16 @@ impl App {
         }
 
         if self.show_info {
-            let loading = if preview.is_some() {
-                "  (developing RAW…)"
-            } else if need_full && full.is_none() {
-                "  (loading full resolution…)"
-            } else {
-                ""
+            let loading = match self.raw_status {
+                Some(status) => format!("  ({status})"),
+                None if need_full && full.is_none() => "  (loading full resolution…)".into(),
+                None => String::new(),
             };
-            self.info_overlay(ui, view, &img, frame, s, loading);
+            self.info_overlay(ui, view, &img, frame, s, &loading);
+        } else if let Some(status) = self.raw_status {
+            let galley = ui.painter().layout_no_wrap(status.into(), egui::FontId::proportional(13.0), Color32::from_gray(220));
+            let pos = egui::pos2(view.max.x - 12.0 - galley.size().x, view.min.y + 12.0);
+            overlay_text(ui, pos, galley);
         }
     }
 
@@ -982,7 +1092,6 @@ impl App {
     }
 
     fn info_overlay(&self, ui: &egui::Ui, view: Rect, img: &crate::decode::HdrImage, frame: usize, scale: f32, loading: &str) {
-        let hdr = self.presenter.as_ref().is_some_and(|p| p.hdr);
         let lines = [
             format!("{}  ({}/{})", self.file_name(), self.index + 1, self.files.len()),
             format!(
@@ -1008,7 +1117,7 @@ impl App {
             ),
             format!(
                 "display: {}   headroom {:.2}× ({})",
-                if hdr { "HDR" } else { "SDR" },
+                self.output().label(),
                 self.headroom(),
                 self.headroom_source()
             ),
@@ -1017,8 +1126,65 @@ impl App {
         let font = egui::FontId::monospace(13.0);
         let galley = ui.painter().layout_no_wrap(text, font, Color32::from_gray(220));
         let pos = view.min + Vec2::splat(12.0);
-        let bg = Rect::from_min_size(pos, galley.size()).expand(8.0);
-        ui.painter().rect_filled(bg, 6.0, Color32::from_black_alpha(170));
-        ui.painter().galley(pos, galley, Color32::WHITE);
+        overlay_text(ui, pos, galley);
+    }
+}
+
+/// Text at `pos` over the image, readable on any photo.
+fn overlay_text(ui: &egui::Ui, pos: Pos2, galley: Arc<egui::Galley>) {
+    let bg = Rect::from_min_size(pos, galley.size()).expand(8.0);
+    ui.painter().rect_filled(bg, 6.0, OVERLAY_FILL);
+    ui.painter().galley(pos, galley, Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_says_hdr_only_with_headroom() {
+        let text = |surface, h, source| Output::new(surface, h).status(h, source);
+        assert_eq!(text(true, 1.0, "from display"), "No HDR headroom");
+        assert_eq!(text(true, 1.04, "manual"), "No HDR headroom (manual)");
+        assert_eq!(text(true, 3.0, "from display"), "HDR 3.0×");
+        assert_eq!(text(true, 4.0, "assumed"), "HDR 4.0× (assumed)");
+        assert_eq!(text(false, 4.0, "assumed"), "SDR");
+    }
+
+    #[test]
+    fn esc_goes_back_one_step_at_a_time() {
+        assert_eq!(Back::next(true, true, true, true, true), Back::Menu);
+        assert_eq!(Back::next(false, true, true, true, true), Back::Shortcuts);
+        assert_eq!(Back::next(false, false, true, true, true), Back::Performance);
+        assert_eq!(Back::next(false, false, false, true, true), Back::Slideshow);
+        assert_eq!(Back::next(false, false, false, false, true), Back::Fullscreen);
+        assert_eq!(Back::next(false, false, false, false, false), Back::Quit);
+    }
+
+    /// A menu is still seen as open at the start of the frame whose Esc closes it.
+    #[test]
+    fn esc_with_a_menu_open_only_closes_the_menu() {
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>| {
+            let (mut open, mut button) = (None, Rect::NOTHING);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                // (the first pass is the one that sees the keys)
+                open.get_or_insert(egui::Popup::is_any_open(ui.ctx()));
+                egui::MenuBar::new().ui(ui, |ui| {
+                    button = ui.menu_button("File", |ui| ui.label("Open")).response.rect;
+                });
+            });
+            (open.unwrap(), button)
+        };
+        let pos = frame(vec![]).1.center();
+        let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        frame(vec![click(true)]);
+        frame(vec![click(false)]);
+        assert!(frame(vec![]).0, "the menu opened");
+        let esc = egui::Event::Key { key: K::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        assert!(frame(vec![esc]).0, "still open when the app handles Esc");
+        assert!(!frame(vec![]).0, "egui closed it");
     }
 }

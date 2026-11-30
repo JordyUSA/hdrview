@@ -124,7 +124,8 @@ impl Gallery {
                         painter.image(tex.id(), r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                     }
                     Some(Thumb::Failed) => {
-                        painter.text(frame.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(size * 0.3), Color32::GRAY);
+                        let color = if i == current { visuals.selection.stroke.color } else { Color32::GRAY };
+                        painter.text(frame.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(size * 0.3), color);
                     }
                     None => {
                         painter.rect_filled(frame.shrink(size * 0.1), 2.0, Color32::from_gray(40));
@@ -132,9 +133,10 @@ impl Gallery {
                 }
                 let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 if names {
+                    let color = if i == current { visuals.selection.stroke.color } else { visuals.text_color() };
                     let mut job = egui::text::LayoutJob::single_section(
                         name.clone(),
-                        egui::TextFormat { font_id: egui::FontId::proportional(11.0), color: visuals.text_color(), ..Default::default() },
+                        egui::TextFormat { font_id: egui::FontId::proportional(11.0), color, ..Default::default() },
                     );
                     job.wrap = egui::text::TextWrapping { max_width: tile.x - 2.0 * PAD, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                     job.halign = Align::Center;
@@ -249,6 +251,8 @@ fn to_srgb8(img: &HdrImage) -> egui::ColorImage {
         return egui::ColorImage::from_rgba_unmultiplied(size, f);
     }
     let m = img.to_srgb;
+    let room = img.roll_off_room(1.0);
+    let knee = 1.0 - room;
     let encode = |v: f32| {
         let v = v.clamp(0.0, 1.0);
         let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
@@ -262,12 +266,26 @@ fn to_srgb8(img: &HdrImage) -> egui::ColorImage {
         .flat_map(|p| {
             let c = [0, 1, 2].map(|i| half::f16::from_bits(p[i]).to_f32());
             let c = decode::hdr_tf::mat_apply(&m, c).map(|v| v.max(0.0));
-            // as the shader does for an SDR display: ease what passes 0.8 into white, hue kept
+            // as the shader does for an SDR display: ease highlights that don't fit into white, hue kept
             let peak = c[0].max(c[1]).max(c[2]);
-            let k = if peak > 0.8 { (0.8 + 0.2 * (1.0 - (-(peak - 0.8) / 0.2).exp())) / peak } else { 1.0 };
+            let k = if room > 0.0 && peak > knee { (knee + room * (1.0 - (-(peak - knee) / room).exp())) / peak } else { 1.0 };
             let [r, g, b] = c.map(|v| encode(v * k));
             [r, g, b, 255]
         })
         .collect();
     egui::ColorImage::from_rgba_unmultiplied(size, &rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::HdrKind;
+
+    #[test]
+    fn thumbnails_keep_sdr_white_and_ease_hdr() {
+        let sdr = to_srgb8(&HdrImage::test_row(HdrKind::Sdr, &[[1.0; 3]]));
+        assert_eq!(sdr.pixels[0], Color32::WHITE);
+        let hdr = to_srgb8(&HdrImage::test_row(HdrKind::Pq, &[[4.0; 3], [1.0; 3]]));
+        assert!(hdr.pixels[1].r() < 255 && hdr.pixels[1].r() < hdr.pixels[0].r(), "{:?}", hdr.pixels);
+    }
 }
