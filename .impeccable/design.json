@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-11-30T12:44:15+00:00",
+  "generatedAt": "2026-12-01T03:17:52+00:00",
   "title": "Design System: hdrview",
   "extensions": {
     "colorMeta": {
@@ -427,7 +427,7 @@
     "dos": [
       "**Do** keep the image area black or neutral grey, and its surrounding controls neutral.",
       "**Do** use egui's shared visuals for standard controls and colours before adding fixed values.",
-      "**Do** use Selection Blue for selected controls and the current gallery image.",
+      "**Do** use Selection Blue for selected controls, the current gallery image and the **Convert** button.",
       "**Do** keep tooltips with command names and shortcuts on symbol-only buttons.",
       "**Do** show HDR or SDR as text as well as colour, with separate photo and display statuses.",
       "**Do** put text over the photo on an opaque background.",

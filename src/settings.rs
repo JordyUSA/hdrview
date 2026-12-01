@@ -82,6 +82,22 @@ impl Default for ConvertSettings {
     }
 }
 
+impl ConvertSettings {
+    /// Take in the setting `what`, unless its value is bad.
+    fn parse(&mut self, what: &str, value: &str) {
+        let flag = value.parse::<bool>().ok();
+        match what {
+            "format" => self.format = Format::from_key(value).unwrap_or(self.format),
+            "quality" => self.quality = value.parse().ok().filter(|v| (1..=100).contains(v)).unwrap_or(self.quality),
+            "keep_hdr" => self.keep_hdr = flag.unwrap_or(self.keep_hdr),
+            "resize" => self.resize = flag.unwrap_or(self.resize),
+            "side" => self.side = value.parse().ok().filter(|v| (16..=65535).contains(v)).unwrap_or(self.side),
+            "details" => self.details = flag.unwrap_or(self.details),
+            _ => {}
+        }
+    }
+}
+
 /// The image cache's sizes, MB.
 pub const CACHE_MB: [u32; 3] = [256, 512, 1024];
 
@@ -113,7 +129,19 @@ pub struct Settings {
     /// Esc quits when there is nothing to leave.
     pub esc_quits: bool,
     pub convert: ConvertSettings,
+    /// How Quick Convert does it.
+    pub quick: ConvertSettings,
+    /// Quick Convert keeps where photos were taken (with their details).
+    pub quick_location: bool,
     pub keys: Keymap,
+    /// In the menu bar: the file's name and position, what the photo is, and what the display shows.
+    pub show_file_status: bool,
+    pub show_photo_status: bool,
+    pub show_display_status: bool,
+    /// In the info panel: where the photo was taken.
+    pub show_location: bool,
+    /// That a RAW is being developed (that it failed is always told).
+    pub show_raw_progress: bool,
     pub show_info: bool,
     pub show_menu: bool,
     pub show_toolbar: bool,
@@ -146,7 +174,14 @@ impl Default for Settings {
             wheel: Wheel::Zoom,
             esc_quits: true,
             convert: ConvertSettings::default(),
+            quick: ConvertSettings { keep_hdr: false, ..ConvertSettings::default() },
+            quick_location: false,
             keys: Keymap::default(),
+            show_file_status: true,
+            show_photo_status: true,
+            show_display_status: true,
+            show_location: true,
+            show_raw_progress: true,
             show_info: false,
             show_menu: true,
             show_toolbar: true,
@@ -226,12 +261,20 @@ impl Settings {
         line("mouse_wheel", &self.wheel.key());
         line("esc_quits", &self.esc_quits);
         line("headroom_keys", &self.keys.headroom);
-        line("convert_format", &self.convert.format.key());
-        line("convert_quality", &self.convert.quality);
-        line("convert_keep_hdr", &self.convert.keep_hdr);
-        line("convert_resize", &self.convert.resize);
-        line("convert_side", &self.convert.side);
-        line("convert_details", &self.convert.details);
+        for (name, c) in [("convert", &self.convert), ("quick_convert", &self.quick)] {
+            line(&format!("{name}_format"), &c.format.key());
+            line(&format!("{name}_quality"), &c.quality);
+            line(&format!("{name}_keep_hdr"), &c.keep_hdr);
+            line(&format!("{name}_resize"), &c.resize);
+            line(&format!("{name}_side"), &c.side);
+            line(&format!("{name}_details"), &c.details);
+        }
+        line("quick_convert_location", &self.quick_location);
+        line("show_file_status", &self.show_file_status);
+        line("show_photo_status", &self.show_photo_status);
+        line("show_display_status", &self.show_display_status);
+        line("show_location", &self.show_location);
+        line("show_raw_progress", &self.show_raw_progress);
         line("show_info", &self.show_info);
         line("show_menu", &self.show_menu);
         line("show_toolbar", &self.show_toolbar);
@@ -276,12 +319,12 @@ impl Settings {
                 "shrink_filter" => s.shrink = Shrink::from_key(value).unwrap_or(s.shrink),
                 "mouse_wheel" => s.wheel = Wheel::from_key(value).unwrap_or(s.wheel),
                 "esc_quits" => s.esc_quits = flag.unwrap_or(s.esc_quits),
-                "convert_format" => s.convert.format = Format::from_key(value).unwrap_or(s.convert.format),
-                "convert_quality" => s.convert.quality = value.parse().ok().filter(|v| (1..=100).contains(v)).unwrap_or(s.convert.quality),
-                "convert_keep_hdr" => s.convert.keep_hdr = flag.unwrap_or(s.convert.keep_hdr),
-                "convert_resize" => s.convert.resize = flag.unwrap_or(s.convert.resize),
-                "convert_side" => s.convert.side = value.parse().ok().filter(|v| (16..=65535).contains(v)).unwrap_or(s.convert.side),
-                "convert_details" => s.convert.details = flag.unwrap_or(s.convert.details),
+                "quick_convert_location" => s.quick_location = flag.unwrap_or(s.quick_location),
+                "show_file_status" => s.show_file_status = flag.unwrap_or(s.show_file_status),
+                "show_photo_status" => s.show_photo_status = flag.unwrap_or(s.show_photo_status),
+                "show_display_status" => s.show_display_status = flag.unwrap_or(s.show_display_status),
+                "show_location" => s.show_location = flag.unwrap_or(s.show_location),
+                "show_raw_progress" => s.show_raw_progress = flag.unwrap_or(s.show_raw_progress),
                 "headroom_keys" => headroom_keys = flag.unwrap_or(false),
                 "raw_cap_highlights" => s.raw_look.cap_highlights = flag.unwrap_or(s.raw_look.cap_highlights),
                 "raw_preview_first" => s.raw_preview_first = flag.unwrap_or(s.raw_preview_first),
@@ -295,6 +338,10 @@ impl Settings {
                 _ => {
                     if let Some(action) = key.strip_prefix("key.") {
                         keys.push((action.to_string(), value.to_string()));
+                    } else if let Some(what) = key.strip_prefix("quick_convert_") {
+                        s.quick.parse(what, value);
+                    } else if let Some(what) = key.strip_prefix("convert_") {
+                        s.convert.parse(what, value);
                     }
                 }
             }
@@ -372,6 +419,13 @@ mod tests {
             wheel: Wheel::Browse,
             esc_quits: false,
             convert: ConvertSettings { format: Format::Jxl, quality: 75, keep_hdr: false, resize: true, side: 1000, details: false },
+            quick: ConvertSettings { format: Format::WebP, quality: 60, keep_hdr: true, resize: true, side: 1500, details: false },
+            quick_location: true,
+            show_file_status: false,
+            show_photo_status: false,
+            show_display_status: false,
+            show_location: false,
+            show_raw_progress: false,
             keys: Keymap::load(&[("Next".into(), "Ctrl+N, Right".into()), ("Quit".into(), String::new())], true),
             show_info: true,
             show_menu: false,
@@ -383,6 +437,10 @@ mod tests {
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
+        let d = Settings::parse("convert_format = png\nquick_convert_quality = 0\nquick_convert_location = maybe\nshow_location = 1");
+        assert_eq!(d, Settings { convert: ConvertSettings { format: Format::Png, ..Default::default() }, ..Default::default() });
+        let q = d.quick;
+        assert!(q.format == Format::Jpeg && q.quality == 90 && !q.keep_hdr && !q.resize && q.details && !d.quick_location && d.show_location);
     }
 
     #[test]

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=hdrview
+GenericName=HDR Image Viewer
+Comment=Fast image viewer that shows HDR photos in HDR
+Exec=hdrview %f
+Icon=hdrview
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=image/jpeg;image/png;image/jxl;image/avif;image/heif;image/heic;image/x-exr;image/vnd.radiance;image/gif;image/x-adobe-dng;image/x-sony-arw;image/x-canon-cr3;image/x-canon-cr2;image/x-nikon-nef;
+StartupWMClass=hdrview

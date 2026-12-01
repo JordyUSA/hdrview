@@ -85,6 +85,49 @@ pub fn list(arg: &Path) -> (Vec<PathBuf>, usize) {
     (files, index)
 }
 
+/// The files of a dropped `text/uri-list`, and whether it also had things that aren't files on
+/// this computer.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn from_uri_list(list: &[u8]) -> (Vec<PathBuf>, bool) {
+    use std::os::unix::ffi::OsStringExt;
+    let mut others = false;
+    let mut files = Vec::new();
+    for line in list.split(|b| matches!(b, b'\n' | b'\r' | 0)).map(<[u8]>::trim_ascii).filter(|l| !l.is_empty() && l[0] != b'#') {
+        let path = match line.split_at_checked(5) {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case(b"file:") => match rest.strip_prefix(b"//") {
+                Some(rest) => rest.iter().position(|b| *b == b'/').map(|i| rest.split_at(i)).filter(|(host, _)| host.is_empty() || host.eq_ignore_ascii_case(b"localhost")).map(|(_, p)| p),
+                None => Some(rest).filter(|p| p.starts_with(b"/")),
+            },
+            _ => None,
+        };
+        match path.and_then(percent_decoded) {
+            Some(path) => files.push(PathBuf::from(std::ffi::OsString::from_vec(path))),
+            None => others = true,
+        }
+    }
+    (files, others)
+}
+
+/// `None` for a bad code, or one for a NUL.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn percent_decoded(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.iter();
+    while let Some(&b) = rest.next() {
+        let b = if b == b'%' {
+            let mut digit = || rest.next().and_then(|d| char::from(*d).to_digit(16));
+            (digit()? * 16 + digit()?) as u8
+        } else {
+            b
+        };
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    Some(out)
+}
+
 fn name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
@@ -129,6 +172,24 @@ fn trim_zeros(d: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn uri_lists_become_files() {
+        use std::os::unix::ffi::OsStrExt;
+        let list = b"# from Dolphin\r\nfile:///a%20b/%C3%A9.png\r\nfile://localhost/c.jpg\nFILE:/d.jpg\n\n";
+        let (files, others) = from_uri_list(list);
+        assert_eq!(files, ["/a b/\u{e9}.png", "/c.jpg", "/d.jpg"].map(PathBuf::from));
+        assert!(!others);
+        // not text, a plain `%` written as its code, and `#` in a name
+        assert_eq!(from_uri_list(b"file:///%FF").0[0].as_os_str().as_bytes(), b"/\xff");
+        assert_eq!(from_uri_list(b"file:///100%25/a%23b.png").0, [PathBuf::from("/100%/a#b.png")]);
+        // not here, or not right
+        for bad in ["https://example.com/a.png", "file://server/a.png", "smb://server/a.png", "file:a.png", "file:///%", "file:///%zz", "file:///a%00b", "file://"] {
+            assert_eq!(from_uri_list(bad.as_bytes()), (vec![], true), "{bad}");
+        }
+        assert_eq!(from_uri_list(b""), (vec![], false));
+    }
 
     #[test]
     fn folder_problems_are_told_apart() {

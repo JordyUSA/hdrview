@@ -37,10 +37,65 @@ pub enum Action {
     CapHighlights,
     Performance,
     Shortcuts,
+    Undo,
+    Close,
+    QuickConvert,
+    CopyImage,
+    CopyPath,
+    ShowInFolder,
+    Trash,
 }
 
+/// What copies the photo besides its own keys: egui tells of it as copying, not as a key.
+pub const COPY: &str = "Ctrl+C";
+
+/// Every action once, as the shortcut editor lists them.
+pub const GROUPS: [(&str, &[Action]); 5] = [
+    ("Files", &[
+            Action::Open,
+            Action::OpenFolder,
+            Action::Close,
+            Action::CopyImage,
+            Action::CopyPath,
+            Action::ShowInFolder,
+            Action::QuickConvert,
+            Action::Convert,
+            Action::Trash,
+            Action::Quit,
+        ]),
+    ("Browsing", &[Action::Prev, Action::Next, Action::First, Action::Last, Action::Slideshow]),
+    (
+        "View",
+        &[
+            Action::Fit,
+            Action::Actual,
+            Action::ZoomIn,
+            Action::ZoomOut,
+            Action::Fullscreen,
+            Action::Info,
+            Action::MenuBar,
+            Action::Toolbar,
+            Action::Gallery,
+        ],
+    ),
+    (
+        "Photo and HDR",
+        &[
+            Action::RotateLeft,
+            Action::RotateRight,
+            Action::PlayPause,
+            Action::HeadroomUp,
+            Action::HeadroomDown,
+            Action::HeadroomAuto,
+            Action::RawHdr,
+            Action::CapHighlights,
+        ],
+    ),
+    ("Other", &[Action::Settings, Action::Undo, Action::Performance, Action::Shortcuts]),
+];
+
 impl Action {
-    pub const ALL: [Action; 29] = [
+    pub const ALL: [Action; 36] = [
         Action::Open,
         Action::OpenFolder,
         Action::Convert,
@@ -70,6 +125,13 @@ impl Action {
         Action::CapHighlights,
         Action::Performance,
         Action::Shortcuts,
+        Action::Undo,
+        Action::Close,
+        Action::QuickConvert,
+        Action::CopyImage,
+        Action::CopyPath,
+        Action::ShowInFolder,
+        Action::Trash,
     ];
 
     pub fn label(self) -> &'static str {
@@ -91,7 +153,7 @@ impl Action {
             Action::RotateRight => "Rotate Right",
             Action::Fullscreen => "Full Screen",
             Action::Slideshow => "Slideshow",
-            Action::PlayPause => "Play / Pause Animation",
+            Action::PlayPause => "Play Animation",
             Action::Info => "Image Info",
             Action::MenuBar => "Menu Bar",
             Action::Toolbar => "Toolbar",
@@ -103,6 +165,13 @@ impl Action {
             Action::CapHighlights => "Cap HDR Highlights",
             Action::Performance => "Performance Metrics",
             Action::Shortcuts => "Keyboard Shortcuts",
+            Action::Undo => "Undo Reset",
+            Action::Close => "Close",
+            Action::QuickConvert => "Quick Convert",
+            Action::CopyImage => "Copy Image",
+            Action::CopyPath => "Copy File Path",
+            Action::ShowInFolder => "Show in Folder",
+            Action::Trash => "Move to Trash…",
         }
     }
 
@@ -150,6 +219,11 @@ impl Action {
             Action::CapHighlights => vec![key(K::C)],
             Action::Performance => vec![key(K::F8)],
             Action::Shortcuts => vec![key(K::F1)],
+            Action::Undo => vec![ctrl(K::Z)],
+            Action::Close => vec![ctrl(K::W)],
+            Action::QuickConvert => vec![shift(ctrl(K::E))],
+            Action::Trash => vec![key(K::Delete)],
+            Action::CopyImage | Action::CopyPath | Action::ShowInFolder => vec![],
         }
     }
 }
@@ -292,6 +366,9 @@ impl Keymap {
 
     /// `a`'s main key, as shown ("" for none).
     pub fn text(&self, a: Action) -> String {
+        if a == Action::CopyImage {
+            return COPY.into();
+        }
         self.chords(a).first().filter(|_| self.is_on(a)).map_or_else(String::new, |c| c.text())
     }
 
@@ -300,7 +377,8 @@ impl Keymap {
         if !self.is_on(a) {
             return String::new();
         }
-        self.chords(a).iter().map(|c| c.text()).collect::<Vec<_>>().join("  ")
+        let fixed = (a == Action::CopyImage).then(|| COPY.to_string());
+        fixed.into_iter().chain(self.chords(a).iter().map(|c| c.text())).collect::<Vec<_>>().join("  ")
     }
 
     /// `label` with `a`'s key after it, if it has one.
@@ -340,6 +418,16 @@ impl Keymap {
 
     pub fn is_default(&self, a: Action) -> bool {
         self.chords(a) == a.defaults()
+    }
+
+    /// Back to every default chord.
+    pub fn reset_all(&mut self) {
+        *self = Keymap { headroom: self.headroom, ..Keymap::default() };
+    }
+
+    /// Whether `a` is what `search` (lower case) looks for: in its name, or one of its keys.
+    pub fn matches(&self, a: Action, search: &str) -> bool {
+        a.label().to_lowercase().contains(search) || self.all_text(a).to_lowercase().split("  ").any(|key| key == search)
     }
 
     /// Back to `a`'s default chords, but for those other actions have now.
@@ -425,6 +513,32 @@ mod tests {
         }
         assert_eq!(Keymap::load(&[], false), Keymap::default());
         assert_eq!(Keymap::default().save(), "");
+    }
+
+    #[test]
+    fn the_editor_lists_every_action_once() {
+        let mut listed: Vec<Action> = GROUPS.iter().flat_map(|(_, actions)| actions.iter().copied()).collect();
+        listed.sort();
+        let mut all = Action::ALL.to_vec();
+        all.sort();
+        assert_eq!(listed, all);
+        let keys = Keymap::default();
+        assert!(keys.matches(Action::ZoomIn, "zoom") && keys.matches(Action::Open, "ctrl+o") && !keys.matches(Action::OpenFolder, "ctrl+o"));
+    }
+
+    #[test]
+    fn new_actions_dont_take_saved_keys_or_repeat() {
+        let keys = Keymap::load(&[("Next".into(), "Delete, Ctrl+W".into()), ("Info".into(), "Ctrl+Shift+E".into())], false);
+        for a in [Action::Trash, Action::Close, Action::QuickConvert] {
+            assert!(keys.chords(a).is_empty() && !Keymap::default().chords(a).is_empty(), "{a:?}");
+        }
+        assert_eq!(keys.pressed(&[press(K::Delete, Modifiers::NONE)]), [Action::Next]);
+        let held = Event::Key { key: K::Delete, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE };
+        assert!(Keymap::default().pressed(&[held]).is_empty());
+        let (shift, both) = (Modifiers::SHIFT, Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(Keymap::default().pressed(&[press(K::Delete, shift)]).is_empty(), "that deletes for good elsewhere");
+        assert_eq!(Keymap::default().pressed(&[press(K::E, both)]), [Action::QuickConvert]);
+        assert!(keys.text(Action::CopyImage) == COPY && keys.matches(Action::CopyImage, "ctrl+c"));
     }
 
     #[test]

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <title>hdrview</title>
+  <path fill="#2292c0" d="M2 5H6A4 4 0 0 0 14 5A1 1 0 0 1 15 6V14A1 1 0 0 1 14 15H2A1 1 0 0 1 1 14V6A1 1 0 0 1 2 5Z"/>
+  <path fill="#073f5c" d="M1 12L4.5 8L10.5 15H2A1 1 0 0 1 1 14Z"/>
+  <circle cx="10" cy="4" r="3.5" fill="#ffc850"/>
+</svg>

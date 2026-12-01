@@ -1,9 +1,11 @@
 [package]
 name = "hdrview"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/JordyUSA/hdrview"
 description = "Fast image viewer that shows HDR photos in HDR (scRGB surface), with JPEG gain maps"
 
 [dependencies]
@@ -24,6 +26,9 @@ lightcraft-meta = { git = "https://github.com/JordyUSA/lightcraft", rev = "65a8b
 # doesn't exist)
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "2680a3b3fe464c7afa3d260b33a828fa94e12f6d" }
 
+# moving photos to the trash (reviewed: a file is only removed once it, or a whole copy of it, is there)
+trash = "=5.4.0"
+
 # HDR JPEG XL (the version lightcraft-codecs uses)
 jxl-oxide = { version = "0.12", default-features = false }
 png = "0.18"
@@ -36,9 +41,10 @@ rfd = "0.17"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
-# the display's HDR headroom from the compositor (wp_color_manager_v1)
+# the display's HDR headroom from the compositor (wp_color_manager_v1); and on the window's own
+# connection (`system`), drag and drop and pictures on the clipboard
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-wayland-client = "0.31"
+wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 libc = "0.2"
 

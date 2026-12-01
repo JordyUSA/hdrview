@@ -74,6 +74,8 @@ pub struct Options {
     pub location: bool,
     /// How to develop camera RAWs.
     pub look: RawLook,
+    /// SDR in sRGB whatever the photo's colours (else in Display P3 unless it is in sRGB).
+    pub srgb: bool,
 }
 
 /// Why a photo wasn't converted.
@@ -145,8 +147,8 @@ fn convert(bytes: &[u8], o: &Options, turns: u8, cancel: &AtomicBool) -> Result<
     let is_srgb = (0..3).all(|i| (0..3).all(|j| (to_srgb[i][j] - if i == j { 1.0 } else { 0.0 }).abs() < 2e-3));
     let space = match (hdr && o.format != Format::Jpeg, is_srgb) {
         (true, _) => NamedSpace::Rec2020,
-        (false, true) => NamedSpace::Srgb,
-        (false, false) => NamedSpace::DisplayP3,
+        (false, srgb) if srgb || o.srgb => NamedSpace::Srgb,
+        (false, _) => NamedSpace::DisplayP3,
     };
     let from_srgb = SRGB.to_space(&space.rgb_space()).to_f32();
     let to_space = |image: &mut Rgb32f| {
@@ -370,10 +372,7 @@ fn shrink(image: Rgb32f, alpha: Option<Plane>, side: usize) -> (Rgb32f, Option<P
 /// The photo's details for its `w` × `h` conversion, as EXIF and XMP, written anew: the picture
 /// is upright now, and what marks places in it (faces, focus) may not be there any more.
 fn details(bytes: &[u8], location: bool, w: usize, h: usize) -> Option<(Vec<u8>, String)> {
-    let mut m = lightcraft_meta::extract(bytes);
-    if let Ok(raw) = lightcraft_raw::probe_info(bytes) {
-        m.fill_missing(&raw.metadata); // (some RAWs keep theirs where only their reader looks)
-    }
+    let mut m = crate::details::read(bytes);
     if m == Metadata::default() {
         return None;
     }
@@ -489,6 +488,23 @@ impl Job {
     }
 }
 
+/// The photo `path`, turned by `turns` quarter turns clockwise, as a PNG for the clipboard: in SDR
+/// and sRGB, as many apps that paste pictures know no other, and with nothing about the photo.
+pub fn picture(path: &Path, turns: u8, look: RawLook, cancel: &AtomicBool) -> Result<(Vec<u8>, Notes), String> {
+    let o = Options { format: Format::Png, quality: 100, keep_hdr: false, max_side: None, details: false, location: false, look, srgb: true };
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        convert(&bytes, &o, turns, cancel)
+    }));
+    crate::loader::trim_heap();
+    match made {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(Stop::Cancelled)) => Err("it was stopped".into()),
+        Ok(Err(Stop::Failed(e))) => Err(e),
+        Err(_) => Err("making the picture stopped unexpectedly".into()),
+    }
+}
+
 struct Sending<W> {
     tx: Sender<Message>,
     wake: W,
@@ -560,7 +576,7 @@ mod tests {
     }
 
     fn options(format: Format) -> Options {
-        Options { format, quality: 95, keep_hdr: true, max_side: None, details: true, location: false, look: RawLook::DEFAULT }
+        Options { format, quality: 95, keep_hdr: true, max_side: None, details: true, location: false, look: RawLook::DEFAULT, srgb: false }
     }
 
     fn converted(bytes: &[u8], o: &Options, turns: u8) -> (Linear, Vec<u8>, Notes) {
@@ -626,6 +642,35 @@ mod tests {
         assert!(near(srgb(&l, 54, 16), base, 0.02), "{:?} for {base:?}", srgb(&l, 54, 16));
         let (l, _, _) = converted(&jpeg, &options(Format::Jpeg), 0);
         assert!(l.gain.is_some());
+    }
+
+    #[test]
+    fn pictures_for_the_clipboard_are_turned_sdr_srgb_and_anonymous() {
+        let dir = std::env::temp_dir().join(format!("hdrview-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (hdr, p3) = (dir.join("hdr.png"), dir.join("p3.png"));
+        std::fs::write(&hdr, hdr_png()).unwrap();
+        // pure P3 red, with where it was taken
+        let meta = Metadata { make: Some("Maker".into()), gps: Some(Gps { latitude: 1.0, longitude: 2.0, altitude: None }), ..Default::default() };
+        let (exif, icc) = (lightcraft_meta::write_exif(&meta), icc::write_named(NamedSpace::DisplayP3));
+        let px = [255u8, 0, 0].repeat(6 * 4);
+        let em = EncodeMeta { icc: Some(&icc), exif: Some(&exif), ..Default::default() };
+        std::fs::write(&p3, encode::encode_png(&EncodeImage::new(6, 4, 3, Samples::U8(&px)), &em).unwrap()).unwrap();
+
+        let go = AtomicBool::new(false);
+        let (out, _) = picture(&hdr, 0, RawLook::DEFAULT, &go).unwrap();
+        let l = decode::decode_full(&out, true, &RawLook::DEFAULT).unwrap();
+        assert!(l.kind == HdrKind::Sdr && l.gain.is_none());
+        let (out, _) = picture(&p3, 1, RawLook::DEFAULT, &go).unwrap();
+        let l = decode::decode_full(&out, true, &RawLook::DEFAULT).unwrap();
+        assert_eq!((l.image.width, l.image.height), (4, 6));
+        assert!((0..3).all(|i| (0..3).all(|j| (l.to_srgb[i][j] - if i == j { 1.0 } else { 0.0 }).abs() < 2e-3)), "{:?}", l.to_srgb);
+        assert!(near(l.image.data[0], [1.0, 0.0, 0.0], 0.01), "{:?}", l.image.data[0]);
+        let m = lightcraft_meta::extract(&out);
+        assert!(m.make.is_none() && m.gps.is_none());
+        assert!(picture(&dir.join("gone.png"), 0, RawLook::DEFAULT, &go).is_err());
+        assert!(picture(&p3, 0, RawLook::DEFAULT, &AtomicBool::new(true)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

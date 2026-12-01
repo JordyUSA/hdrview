@@ -1,4 +1,4 @@
-//! The performance panel, over the bottom half of the window: how long each image took to load
+//! The performance panel, under the photo: how long each image took to load
 //! completely (from when it was asked for until it is on screen in full quality, a RAW developed),
 //! and the process's memory (resident RAM and swap, from `/proc/self/status`).
 
@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Rect, RichText, Stroke, Vec2};
+use egui::{Color32, RichText, Stroke, Vec2};
 
 /// Loads remembered.
 const KEEP: usize = 500;
@@ -111,9 +111,16 @@ impl Perf {
         self.mem.clear();
     }
 
-    /// Sample the memory (when due) and draw the panel over the bottom half of `screen`;
-    /// returns whether it stays open.
-    pub fn ui(&mut self, ctx: &egui::Context, screen: Rect, app: &str, load_ahead: &mut bool) -> bool {
+    /// The least room for the panel and the photo.
+    pub const ROOM: f32 = 170.0;
+
+    /// How high the panel is where there are `available` points: some are left for the photo.
+    pub fn height(available: f32) -> f32 {
+        (available * 0.45).clamp(90.0, 320.0).min((available - 80.0).max(60.0))
+    }
+
+    /// Sample the memory (when due) and draw the panel's contents; returns whether it stays open.
+    pub fn ui(&mut self, ui: &mut egui::Ui, app: &str, load_ahead: &mut bool) -> bool {
         let now = Instant::now();
         if self.mem.front().is_none_or(|(t, _)| now.duration_since(*t) >= SAMPLE) {
             self.mem.push_front((now, Mem::read()));
@@ -121,38 +128,43 @@ impl Perf {
                 self.mem.pop_back();
             }
         }
-        ctx.request_repaint_after(SAMPLE);
+        ui.ctx().request_repaint_after(SAMPLE);
 
-        let rect = Rect::from_min_max(egui::pos2(screen.min.x, screen.center().y), screen.max);
         let mut open = true;
-        egui::Area::new(egui::Id::new("perf")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
-            egui::Frame::NONE.fill(Color32::from_gray(18)).inner_margin(12.0).show(ui, |ui| {
-                // values stand out from their (weak) headings
-                ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(180);
-                let inner = rect.size() - Vec2::splat(24.0);
-                ui.set_min_size(inner);
-                ui.set_max_size(inner);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("⏱ Performance — {app}")).strong().size(16.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let close = ui.button("✖").on_hover_text("Close  (F8 or Esc)");
-                        close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
-                        if close.clicked() {
-                            open = false;
-                        }
-                        if ui.button("Reset").clicked() {
-                            self.reset();
-                        }
-                        ui.checkbox(load_ahead, "Load ahead")
-                            .on_hover_text("Decode the neighbouring images ahead and keep visited ones; off, every image loads from scratch");
-                    });
-                });
-                ui.separator();
-                ui.columns(2, |cols| {
-                    self.loads_ui(&mut cols[0]);
-                    self.memory_ui(&mut cols[1]);
+        // values stand out from their (weak) headings
+        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(180);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let close = ui.button("✖").on_hover_text("Close");
+                close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+                if close.clicked() {
+                    open = false;
+                }
+                if ui.button("Reset").clicked() {
+                    self.reset();
+                }
+                ui.checkbox(load_ahead, "Load ahead")
+                    .on_hover_text("Decode the neighbouring images ahead and keep visited ones; off, every image loads from scratch");
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(format!("⏱ Performance — {app}")).strong().size(16.0)).truncate());
                 });
             });
+        });
+        ui.separator();
+        // (the graph takes what is left below the numbers)
+        let graph = (ui.available_height() - 120.0).max(60.0);
+        egui::ScrollArea::vertical().auto_shrink(false).min_scrolled_height(0.0).show(ui, |ui| {
+            // side by side, where the numbers have room for it
+            if ui.available_width() >= 640.0 {
+                ui.columns(2, |cols| {
+                    self.loads_ui(&mut cols[0]);
+                    self.memory_ui(&mut cols[1], graph);
+                });
+            } else {
+                self.loads_ui(ui);
+                ui.separator();
+                self.memory_ui(ui, graph);
+            }
         });
         open
     }
@@ -191,13 +203,18 @@ impl Perf {
             ui.label(RichText::new(format!("{} left before they had loaded (not counted)", self.skipped)).weak());
         }
         ui.add_space(6.0);
+        // (the times stay in view beside long names)
+        let names = (ui.available_width() - 180.0).max(60.0);
         egui::Grid::new("perf-loads").num_columns(3).striped(true).spacing([16.0, 2.0]).show(ui, |ui| {
             ui.label(RichText::new("file").weak());
             ui.label(RichText::new("first picture").weak());
             ui.label(RichText::new("complete").weak());
             ui.end_row();
             for l in self.loads.iter().take(ROWS) {
-                ui.label(&l.name);
+                ui.horizontal(|ui| {
+                    ui.set_max_width(names);
+                    ui.add(egui::Label::new(&l.name).truncate()).on_hover_text(&l.name);
+                });
                 ui.label(l.first_ms.map_or("—".into(), ms_text));
                 ui.label(if l.failed { "failed".into() } else { ms_text(l.ms) });
                 ui.end_row();
@@ -205,7 +222,7 @@ impl Perf {
         });
     }
 
-    fn memory_ui(&self, ui: &mut egui::Ui) {
+    fn memory_ui(&self, ui: &mut egui::Ui, graph: f32) {
         ui.label(RichText::new("Memory: RAM + swap (this process)").strong());
         let m = self.mem.front().map_or_else(Mem::default, |(_, m)| *m);
         ui.label(RichText::new(mb(m.ram + m.swap)).size(28.0).strong().color(Color32::WHITE));
@@ -222,12 +239,12 @@ impl Perf {
             ui.end_row();
         });
         ui.add_space(6.0);
-        self.graph(ui);
+        self.graph(ui, graph);
     }
 
     /// RAM and swap stacked over the last [`GRAPH`], newest at the right.
-    fn graph(&self, ui: &mut egui::Ui) {
-        let size = Vec2::new(ui.available_width(), ui.available_height().max(60.0));
+    fn graph(&self, ui: &mut egui::Ui, height: f32) {
+        let size = Vec2::new(ui.available_width(), height);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, Color32::from_gray(20));
@@ -269,6 +286,14 @@ fn mb(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_leaves_room_for_the_photo() {
+        for available in [120.0, 200.0, 400.0, 900.0, 2000.0] {
+            let h = Perf::height(available);
+            assert!(h >= 60.0 && available - h >= if available < Perf::ROOM { 59.0 } else { 79.0 }, "{h} of {available}");
+        }
+    }
 
     #[test]
     fn reads_own_memory() {

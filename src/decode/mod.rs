@@ -107,7 +107,7 @@ pub struct HdrImage {
     pub file: FileMeta,
 }
 
-/// About the file rather than its pixels, for the title bar.
+/// About the file rather than its pixels, for the title bar and the info panel.
 #[derive(Clone, Debug, Default)]
 pub struct FileMeta {
     pub size: u64,
@@ -116,13 +116,16 @@ pub struct FileMeta {
     pub taken: Option<lightcraft_meta::DateTime>,
     /// Exif / XMP star rating (0..=5; -1 = rejected).
     pub rating: Option<i8>,
+    /// How it was taken.
+    pub details: crate::details::Details,
 }
 
 impl FileMeta {
     fn read(path: &Path, bytes: &[u8]) -> FileMeta {
         let fs = std::fs::metadata(path).ok();
-        let m = lightcraft_meta::extract(bytes);
+        let m = crate::details::read(bytes);
         FileMeta {
+            details: crate::details::Details::new(&m),
             size: fs.as_ref().map_or(bytes.len() as u64, std::fs::Metadata::len),
             modified: fs.and_then(|f| f.modified().ok()),
             taken: m.capture_time,

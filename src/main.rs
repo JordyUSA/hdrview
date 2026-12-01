@@ -3,6 +3,7 @@
 mod app;
 mod convert;
 mod decode;
+mod details;
 mod files;
 mod gallery;
 mod headroom;
@@ -13,6 +14,8 @@ mod perf;
 mod present;
 mod settings;
 mod title;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod wayland;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

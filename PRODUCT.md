@@ -45,14 +45,20 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 - Zoom at the cursor, pan, fit, 100 %, quarter-turn rotation, full screen, slideshow (4 s by default), and animated GIF playback. Options control folder looping, kept zoom, what the wheel does, scaling filters and keyboard shortcuts.
 - Optional menu bar, toolbar, thumbnail gallery, info overlay and performance panel, plus a keyboard shortcuts window.
 - If a folder is empty, missing or unreadable, hdrview explains why and keeps any open photos and the current view.
-- Drag and drop isn't available, because winit 0.30 doesn't support file drops on native Wayland.
-- **Converter:** saves the current photo or whole folder as new files. It never replaces existing files and runs in the background, one photo at a time.
+- **Drag and drop:** drop a photo or folder on the window to open it. winit 0.30 doesn't support drops on native Wayland, so `src/wayland.rs` handles them on the window's own connection. It was tested with Dolphin on KWin 6.8; other compositors may behave differently. Other systems use winit's support.
+- **Close** goes back to the start screen. Files and running conversions aren't affected.
+- **Copy Image** copies a full-size SDR sRGB PNG with the on-screen rotation and no photo details. On Wayland, `src/wayland.rs` puts it on the clipboard, because egui copies images through X11. **Copy File Path** copies the full path, and **Show in Folder** opens the folder without selecting the file.
+- **Move to Trash** always asks first. It's the only command that moves or removes originals, and it never permanently deletes a photo instead. It uses the reviewed `trash` crate, pinned to 5.4.0. If the trash is on another drive, the original is only removed after it has been copied there. Links that might need copying between drives are refused.
+- **Image info** shows the camera, lens, exposure, focal length, date and location from the file, then technical details. Location is on by default and can be hidden. Nothing is looked up online.
+- The file name, photo status and display status in the menu bar can each be hidden, and so can RAW developing messages. RAW failures always appear.
+- **Converter:** saves the current photo or whole folder as new files. It never replaces existing files and runs in the background, one photo at a time. With its window closed, the main window shows its progress and result, also in full screen. Afterwards it can show the folder or, for a single photo, open the new file.
+  - **Quick Convert:** converts the current photo straight away with its own saved settings. Defaults: JPEG, SDR, 90% quality, photo details kept and location left out. Its location setting is saved; the Convert window's is off every time.
   - **Formats:** JPEG, JPEG XL, PNG, TIFF and lossless WebP. HDR can be kept as a JPEG gain map, or as Rec. 2020 PQ in JPEG XL and PNG. Other output is SDR, in sRGB or Display P3.
   - **Source:** uses the original file at full size, not the on-screen copy. RAWs are developed, never saved from their preview. Very large photos can need several GB of memory.
   - **Privacy:** photo details are written again without face regions, focus points or, by default, location. Titles, captions and keywords are kept and could still name a place. TIFF keeps details as XMP, but not EXIF.
   - **Saving:** uses `craft-atomic` from craft-libs, pinned to a reviewed commit because the release tag in its README doesn't exist.
 - HDR (PQ and HLG) colour JPEG XL files use hdrview's own decoder. The shared one tone maps HDR to SDR when asked for linear light. Greyscale and ICC-based HDR JPEG XL files still use the shared decoder.
-- It's a viewer, not an editor: rotation and RAW look settings change only what's shown, never the image file.
+- It's a viewer, not an editor: rotation and RAW look settings change only what's shown, never the image file. Copies and conversions use them.
 
 **Formats**
 - Recognises common image extensions plus HEIC/HEIF, AVIF, JPEG XL, PSD/PSB, EXR, Radiance HDR and many camera RAW types. `src/files.rs` has the full list; being listed doesn't guarantee that every variant decodes.
@@ -73,14 +79,15 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 - Screen-size images load first, with full resolution only when needed. Decoding and thumbnails run on background threads. Don't block the UI thread with image work.
 - Memory budgets: 256 MB for the decoded image cache and 100 MB for gallery thumbnails. These are cache targets, not limits on the whole process.
 - Nearby images load ahead by default. After a RAW settings change, the old image stays up until the new one is ready.
-- Menu, toolbar and keyboard commands share the `Action` list in `src/keys.rs`. Its keymap supplies every shortcut shown in the app. Shortcuts are off while a widget has keyboard focus.
+- Menu, toolbar and keyboard commands share the `Action` list in `src/keys.rs`. Its keymap supplies every shortcut shown in the app. Shortcuts are off while typing. Otherwise only the keys a selected control needs are kept from them: Space and Enter for buttons, plus the arrows for sliders and open menus. On buttons and thumbnails, the arrows change photos. The first Esc only leaves the selected control.
+- Every settings reset can be undone for about 10 seconds, until another setting changes, with a button or a shortcut (Ctrl+Z by default).
 - Preferences are saved as readable text in `$XDG_CONFIG_HOME/hdrview/settings.conf` (or `~/.config/hdrview/settings.conf`). Keep existing keys working, including the Default look's old name. Environment overrides last for one run and aren't saved. Shortcuts are saved only if changed.
 
 **Terms:** headroom, SDR white, peak, gain map, develop, embedded preview, look, cap highlights.
 
 **Undecided**
 - Support beyond Linux. Some code is cross-platform, but automatic headroom needs a Wayland compositor and the memory readings use Linux's `/proc`.
-- Packaging, distribution and public release plans.
+- Public release plans. The repository and its releases are private. Version 1.0.0 is a Linux x86-64 archive built on Fedora, so it needs glibc 2.44 or newer. Build release files with the home folder's path replaced (`--remap-path-prefix`).
 
 ## Brand Commitments
 
@@ -93,7 +100,8 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 - Behaviour is documented in source comments, tests and commit messages. `Cargo.toml` has the product description and the licence (MIT OR Apache-2.0).
 - Commit `584cc86` records peak memory falling from 1043 to 635 MB in a fast slideshow of LightCraft exports. That's one historical test, not a current or general benchmark.
 - `--check` and the performance panel can produce new measurements.
-- The repository has no README, logo, screenshots, sample photos, user research, testimonials or published comparisons with other viewers. Don't invent any of these, or claim hdrview is faster than another viewer without measurements.
+- `README.md` describes the features, requirements, installation and known limits. The logo is `assets/hdrview.svg`, with a simpler version for 16px. `assets/hdrview.desktop` is the launcher.
+- The repository has no screenshots, sample photos, user research, testimonials or published comparisons with other viewers. Don't invent any of these, or claim hdrview is faster than another viewer without measurements.
 
 ## Product Principles
 
@@ -107,4 +115,4 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 
 ## Accessibility & Inclusion
 
-No accessibility standard or specific user needs have been set; this is undecided. Commands in the shared `Action` list have keyboard shortcuts, and toolbar buttons have hover text with their names and shortcuts. This isn't full keyboard access: some settings have no shortcut. AccessKit is on. Toolbar buttons, gallery tiles and the image area have accessible names, and the interface tests check key names. Orca and text scaling haven't been tested. Contrast was measured for main text in SDR screenshots, but not for every state or on an HDR display.
+No accessibility standard or specific user needs have been set; this is undecided. Commands in the shared `Action` list have keyboard shortcuts, and toolbar buttons have hover text with their names and shortcuts. This isn't full keyboard access: some settings have no shortcut. AccessKit is on. Toolbar buttons, gallery tiles and the image area have accessible names, and the photo's includes its HDR, SDR or RAW status. The interface tests check key names and keyboard focus. Orca and text scaling haven't been tested. Contrast was measured for main text in SDR screenshots, but not for every state or on an HDR display.

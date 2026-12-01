@@ -122,11 +122,11 @@ There's no separate theme file. Inherited values come from `egui::Visuals::dark(
 The palette is mostly neutral grey, with a few colours that each have a specific job.
 
 ### Primary
-- **Selection Blue** (`selection-blue`): the current gallery tile and selected controls.
+- **Selection Blue** (`selection-blue`): the current gallery tile, selected controls and the **Convert** button.
 - **Selection Ice** (`selection-ice`): text and icons on selected controls, and the current gallery tile's file name (or `?`).
 
 ### Secondary
-- **HDR Amber** (`hdr-amber`): `Photo: HDR`, and `Display: HDR` when there is HDR headroom. Other photo and display statuses use Status Grey.
+- **HDR Amber** (`hdr-amber`): `Photo: HDR`, and `Display: HDR` when there is HDR headroom. Only the HDR value is amber: the manual limit and all other statuses use Status Grey.
 
 ### Tertiary
 - **RAM Blue** (`ram-blue`) and **Swap Orange** (`swap-orange`): memory labels and graph areas. The graph fills apply `gamma_multiply(0.55)`.
@@ -170,13 +170,13 @@ The app sets egui's weak text to `text` instead of 60% of normal text, which was
 
 ## Layout
 
-The image area fills the space left by the menu bar and toolbar at the top and the gallery at the bottom. Each panel can be turned off, and all three are hidden in full screen. The gallery also hides when no files are open.
+The image area fills the space left by the menu bar and toolbar at the top and the gallery and performance panel at the bottom. Each can be turned off. Full screen hides them all except the performance panel. The gallery also hides when no files are open.
 
 - **Window:** requests 1400 × 900 logical points and starts maximized. There are no responsive breakpoints.
 - **Spacing:** egui's default gap is 8px across and 3px down. Toolbar buttons and rows are 2px apart, and top and bottom panels have 8px × 2px inner margins.
 - **Gallery:** a horizontal strip that centres the current image when it changes. Thumbnails default to 70px and can be set from 32 to 256px, with 4px padding. File names add 16px to the tile height.
 - **Image info:** text starts 12px from the image area's top-left corner. Its background extends 8px beyond the text.
-- **Performance panel:** covers the bottom half of the window, including the gallery when it's visible. It has 12px padding and two columns: load times and memory.
+- **Performance panel:** sits below the photo and above the gallery, never over either. It takes 45% of the space left, from 90 to 320px, or less if the photo would get under 80px. It replaces the gallery if both don't fit. It has 12px padding and scrolls. Load times and memory are side by side, or stacked below 640px.
 - **Table spacing:** performance statistics use 16px × 2px gaps; the shortcuts window uses 24px × 4px.
 
 ## Elevation & Depth
@@ -209,24 +209,25 @@ Standard buttons are compact and use egui's styling.
 ### Toolbar Buttons
 Compact buttons with 18px drawn icons and a minimum size of 30px × 30px. In narrow windows, the toolbar wraps between groups.
 - **Default:** no frame unless selected; egui adds interaction styling.
+- **Disabled:** zoom and rotate, until a photo is shown. They stay disabled for a broken file.
 - **Selected:** Selection Blue background with Selection Ice text. Used for active states such as Fit, 100 %, Image Info, Gallery and Slideshow.
 - **Groups:** open; previous and next; rotate; zoom; image info and gallery; slideshow and full screen. Performance opens from Settings or with F8.
 - **Tooltip:** gives the command and its shortcut. Keep this for symbol-only buttons.
 
 ### Navigation
-The menu bar has File, View, Go, RAW and Help menus, with only frequently used commands. RAW has HDR developing, the looks and a link to its settings. Right-click the image area to show or hide bars, or open Convert and Settings. Menu items show their shortcuts on the right, and shared on/off commands use ☑ or ☐. Menus use egui's compact style, with transparent default buttons and no button borders. View menu groups have up to four items. The right side shows the file name, position, then separate statuses such as `Photo: SDR` and `Display: HDR 3.0×`. At about 1.0×, the display status is `No HDR headroom`. Manual and assumed values are labelled. If a manual limit is higher than the display's, both appear: `Display: HDR 3.0× · Manual limit: 4.0×`. In narrow windows, the file name is shortened and then hidden, followed by the photo status, position and display status, so they never overlap the menus. Esc goes back one step at a time (menu, folder message, closing question, Settings, Convert, shortcuts, performance panel, slideshow, full screen), then quits unless that's turned off.
+The menu bar has File, View, Go, RAW and Help menus, with only frequently used commands. RAW has HDR developing, the looks and a link to its settings. Right-click the image area for common commands: open and close, view, copy and Show in Folder, RAW, bars, convert and Settings, then Move to Trash. Rotate, Copy, RAW and Show Bars are submenus. File has the file commands too. Long menus scroll in small windows. Menu items show their shortcuts on the right, and shared on/off commands use ☑ or ☐. **Play Animation** is enabled only for animations, and ticked only while one plays. Menus use egui's compact style, with transparent default buttons and no button borders. View menu groups have up to four items. The right side shows the file name, position, then separate statuses such as `Photo: SDR` and `Display: HDR 3.0×`. The file details and each status can be hidden in Settings. At about 1.0×, the display status is `No HDR headroom`. Manual and assumed values are labelled. If a manual limit is higher than the display's, both appear: `Display: HDR 3.0× · Manual limit: 4.0×`. In narrow windows, the file name is shortened and then hidden, followed by the photo status, position and display status, so they never overlap the menus. Esc first only leaves the selected control. It then goes back one step at a time (menu, folder message, closing question, Settings, Convert, shortcuts, performance panel, slideshow, full screen), then quits unless that's turned off.
 
 ### Inputs / Fields
 Sliders, checkboxes, radio buttons and selectable labels use egui's styling. The headroom slider is logarithmic and stops at the display's reported headroom. Opening the menu never changes the saved limit. RAW sliders update their value while dragged, but the image is developed again only when the slider is released. Clicks and keyboard changes apply straight away. Explanations use tooltips or 11px weak text.
 
 ### Settings
-A movable window that keeps the photo visible and applies changes straight away. Pages are listed on the left, or above the settings in narrow windows: General, Display, Scaling, RAW photos, Gallery & title, and Mouse & keys. Each has **Reset this page**. Manual headroom is under **Advanced** on the Display page, which starts open only if a manual limit is set.
+A movable window that keeps the photo visible and applies changes straight away. Pages are listed on the left, or above the settings in narrow windows: General, Display, Scaling, RAW photos, Gallery & title, Convert (for Quick Convert), and Mouse & keys. Each has **Reset this page**, except Mouse & keys, which has **Reset mouse and keys** and a separate **Reset all shortcuts**. Every reset can be undone (see Notices). In the Default look, the RAW adjustments are collapsed under **Adjustments: Accurate and Camera-like only**. Without HDR or headroom, the Display page says what to check, but doesn't claim to know the cause. Manual headroom is under **Advanced** on the Display page, which starts open only if a manual limit is set.
 
 ### Shortcut Editor
-Each row has a left-aligned command name, its keys, and buttons to remove or add keys. **Reset** appears if they've changed. Click a key to replace it. While waiting for a key, the row shows `Press a key…`. If the key is taken, it names the other command and asks before moving it. Keep each key beside its ✖ when a row wraps. Never hard-code a shortcut in a label.
+Commands are grouped (Files, Browsing, View, Photo and HDR, Other), with a search by name or key above them. Each row has a left-aligned command name, its keys, and buttons to remove or add keys. **Reset** appears if they've changed. Click a key to replace it. While waiting for a key, the row shows `Press a key…`. If the key is taken, it names the other command and asks before moving it. Keys that wrap stay in their own column, each beside its ✖. The buttons are at least 24px. Copy Image's Ctrl+C is marked `(fixed)`, but other keys can be added. Never hard-code a shortcut in a label.
 
 ### Convert
-A window that fits its content: what to convert, format, HDR, size, photo details and folder. A note explains what the selected format does with HDR. The window then shows progress and Cancel, followed by a summary and any problems. If hdrview is closed while converting, it offers **Keep converting** or **Stop and quit**.
+A window that fits its content: what to convert, format, HDR, size, photo details and folder. A note explains what the selected format does with HDR. **Convert** is the one standard button in Selection Blue. The window then shows progress and Cancel, followed by a summary, any problems, **Show in Folder**, **Back to options** and **Done**, plus **Open Photo** for a single photo. If opening either fails, it says why. If hdrview is closed while converting, it offers **Keep converting** or **Stop and quit**.
 
 ### Gallery Tiles
 Each tile shows the whole thumbnail and, if enabled, a centred one-line file name that shortens with `…`. Hovering shows the full name, and keyboard focus adds a 2px white outline. Tiles have accessible names.
@@ -236,25 +237,36 @@ Each tile shows the whole thumbnail and, if enabled, a centred one-line file nam
 - **Failed:** a centred grey `?`.
 
 ### Image Info
-Optional monospace text on an opaque Performance Ground background, showing file, format, HDR, decode, zoom and display details. It covers part of the photo but doesn't change how the image is rendered.
+Optional monospace text on an opaque Performance Ground background, showing the file name, then camera, lens, exposure, focal length, date and location, then format, HDR, decode, zoom and display details. Missing details are left out, and the panel is cut short if it doesn't fit. It covers part of the photo but doesn't change how the image is rendered.
 
 ### RAW Preview Status
-While a preview stands in for a developed RAW, the top-right corner shows `SDR preview · developing HDR…` or `developing SDR…`. If developing fails, it says so. After a settings change, it shows `Previous version · updating RAW…` until the new version is ready. It uses 13px `text-overlay` text on the same background as image info. When image info is on, the message appears there instead.
+While a preview stands in for a developed RAW, the top-right corner shows `SDR preview · developing HDR…` or `developing SDR…`. If developing fails, it says so. Settings can hide progress messages, but not failures. After a settings change, it shows `Previous version · updating RAW…` until the new version is ready. It uses 13px `text-overlay` text on the same background as image info. When image info is on, the message appears there instead.
 
 ### Performance Panel
 A flat panel with large load-time and memory figures, small tables and a 60-second memory graph. RAM and swap are stacked, with a 1.5px white line for their total. Their labels use the same colours as the graph.
 
 ### Start Screen
-`Open a photo or folder` appears above **Open File…** and **Open Folder…** buttons (150px × 32px), with shortcuts below. The buttons stack in narrow windows. Folder problems appear above in `text-hover`. Don't mention drag and drop, because winit doesn't support it on Wayland.
+`Open a photo or folder` appears above **Open File…** and **Open Folder…** buttons (150px × 32px), with shortcuts below. The buttons stack in narrow windows. Folder problems appear above in `text-hover`. Files can also be dropped here, but the screen doesn't mention it because not every compositor has been tested.
+
+### Dropping Files
+While files are dragged over the window, the image area gets a 2px white outline and `Drop to open` in the centre, on Performance Ground.
+
+### Trash Question
+`Move “name” to Trash?`, with **Cancel** and **Move to Trash**. It blocks everything else but doesn't dim the photo. Cancel is selected first, and one Esc cancels. Slideshows wait while it's open.
 
 ### Folder Message
 If photos are already open, a folder problem appears at the top centre on Performance Ground, with **Open Another Folder…** and a close button. The current photo and view stay as they are. Hovering over the message shows the full path.
 
 ### Hints
-When a bar is hidden, a message such as `Menu Bar hidden · Press M to show` appears at the bottom centre for 4 seconds, with the same background as image info.
+When a bar is hidden, a message such as `Menu Bar hidden · Press M to show` appears at the bottom centre for 4 seconds, with the same background as image info. Hints stay under windows and above notices.
+
+### Notices
+Small messages with buttons on Performance Ground, with a 1px border and no shadow.
+- **Undo:** `General reset` with **Undo**, at the bottom centre for 10 seconds or until another setting changes. It stays while it's hovered or its button is selected. With Settings open, it moves to the bottom of the app window, usually below Settings.
+- **Conversion:** at the bottom right of the image area while the Convert window is closed, also in full screen. It shows `Converting 12/24`, then `Conversion done` for 10 seconds. `Conversion: 3 failed` stays until clicked. Clicking it opens Convert.
 
 ### Loading and Error Messages
-Centred 18px Status Grey text on black: `Loading…`, or `Can't open <file>:` with the reason and what to do next. Error messages don't use a separate error colour. Use words such as `Left` for arrow keys, because the interface font has no arrow symbols.
+18px Status Grey text on black, with each line centred: `Loading…`, or `Can't open <file>:` with the reason and what to do next. Error messages don't use a separate error colour. Use words such as `Left` for arrow keys, because the interface font has no arrow symbols.
 
 ### Motion
 The app doesn't define its own interface transitions. egui handles interface animation, with a default `animation_time` of 0.2 seconds. Slideshow timing and animated image playback are viewing features, not interface motion.
@@ -266,7 +278,7 @@ The app doesn't define its own interface transitions. egui handles interface ani
 ### Do:
 - **Do** keep the image area black or neutral grey, and its surrounding controls neutral.
 - **Do** use egui's shared visuals for standard controls and colours before adding fixed values.
-- **Do** use Selection Blue for selected controls and the current gallery image.
+- **Do** use Selection Blue for selected controls, the current gallery image and the **Convert** button.
 - **Do** keep tooltips with command names and shortcuts on symbol-only buttons.
 - **Do** show HDR or SDR as text as well as colour, with separate photo and display statuses.
 - **Do** put text over the photo on an opaque background.
