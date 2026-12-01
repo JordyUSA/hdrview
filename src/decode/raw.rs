@@ -429,7 +429,7 @@ fn libraw_tone(image: &mut Rgb32f, m: &[[f32; 3]; 3], wb: [f32; 3]) {
         top = top.max(val);
     }
     let white = (top * 8) as f32 / 65535.0;
-    let curve = ToneTable::new(&Bt709Curve::dcraw());
+    let curve = ToneTable::new(&Bt709Curve::new());
     par_rows(&mut image.data, w, |_, row| {
         for p in row {
             *p = p.map(|v| curve.apply(v / white));
@@ -669,8 +669,7 @@ fn adjust_maximum(raw: &mut RawImage) {
     }
 }
 
-/// dcraw's `gamma_curve(0.45, 4.5, …)`: a power segment joined to a linear toe, the toe's end
-/// and the offset solved for a smooth join (≈ BT.709's 0.018 and 0.099).
+/// BT.709's curve: a power segment joined smoothly to a linear toe.
 struct Bt709Curve {
     pwr: f32,
     slope: f32,
@@ -680,16 +679,10 @@ struct Bt709Curve {
 }
 
 impl Bt709Curve {
-    fn dcraw() -> Bt709Curve {
-        let (pwr, ts) = (0.45f64, 4.5f64);
-        let mut bnd = [0.0f64, 1.0];
-        let mut g2 = 0.0;
-        for _ in 0..48 {
-            g2 = (bnd[0] + bnd[1]) / 2.0;
-            let hi = ((g2 / ts).powf(-pwr) - 1.0) / pwr - 1.0 / g2 > -1.0;
-            bnd[usize::from(hi)] = g2;
-        }
-        Bt709Curve { pwr: pwr as f32, slope: ts as f32, knee: (g2 / ts) as f32, offset: (g2 * (1.0 / pwr - 1.0)) as f32 }
+    /// With the constants to more digits than BT.709's 0.018 and 0.099, as in BT.2020 for 12 bits
+    /// and more: where the two segments meet with the same slope.
+    fn new() -> Bt709Curve {
+        Bt709Curve { pwr: 0.45, slope: 4.5, knee: 0.018_053_97, offset: 0.099_296_82 }
     }
 
     fn encode(&self, r: f32) -> f32 {
@@ -805,19 +798,24 @@ mod tests {
     }
 
     #[test]
-    fn dcraw_curve_is_bt709() {
-        let c = Bt709Curve::dcraw();
+    fn bt709_curve_is_smooth() {
+        let c = Bt709Curve::new();
         assert!((c.knee - 0.018).abs() < 1e-3, "{}", c.knee);
         assert!((c.offset - 0.099).abs() < 1e-3, "{}", c.offset);
         assert!((c.encode(1.0) - 1.0).abs() < 1e-6);
         // continuous at the knee
         assert!((c.encode(c.knee - 1e-6) - c.encode(c.knee)).abs() < 1e-4);
         assert!(c.encode(2.0) > 1.0);
+        // (to the bit what 1.0.0 had, so that photos stay as they were)
+        assert_eq!((c.knee.to_bits(), c.offset.to_bits()), (0x3c93e5eb, 0x3dcb5c22));
+        // the slopes on both sides of the knee are the same
+        let slope = c.pwr * (1.0 + c.offset) * c.knee.powf(c.pwr - 1.0);
+        assert!((slope - c.slope).abs() < 1e-4, "{slope}");
     }
 
     #[test]
     fn tone_table_is_the_curve() {
-        let curve = Bt709Curve::dcraw();
+        let curve = Bt709Curve::new();
         let table = ToneTable::new(&curve);
         let mut worst = 0f32;
         for i in 0..=500_000 {

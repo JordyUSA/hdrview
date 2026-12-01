@@ -1,9 +1,10 @@
 [package]
 name = "hdrview"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.95"
-license = "MIT OR Apache-2.0"
+# (CDDL-1.0: src/decode/adobe_coeff.rs, from LibRaw)
+license = "(MIT OR Apache-2.0) AND CDDL-1.0"
 readme = "README.md"
 repository = "https://github.com/JordyUSA/hdrview"
 description = "Fast image viewer that shows HDR photos in HDR (scRGB surface), with JPEG gain maps"

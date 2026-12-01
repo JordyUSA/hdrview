@@ -96,14 +96,14 @@ RAWs: DNG, CR2, CR3, NEF, NRW, ARW, RAF, RW2, PEF, SRW, ORF, 3FR, FFF, ERF and I
 ## Install
 
 ### Download
-Download `hdrview-1.0.0-linux-x86_64.tar.gz` and its `.sha256` file from the
-[releases page](https://github.com/JordyUSA/hdrview/releases). The repository is private, so you need
-access to it. In the folder you downloaded them to, run:
+Download `hdrview-1.0.1-linux-x86_64.tar.gz` and its `.sha256` file from the
+[releases page](https://github.com/JordyUSA/hdrview/releases). In the folder you downloaded them to,
+run:
 
 ```sh
-sha256sum -c hdrview-1.0.0-linux-x86_64.tar.gz.sha256
-tar -xzf hdrview-1.0.0-linux-x86_64.tar.gz
-cd hdrview-1.0.0-linux-x86_64
+sha256sum -c hdrview-1.0.1-linux-x86_64.tar.gz.sha256
+tar -xzf hdrview-1.0.1-linux-x86_64.tar.gz
+cd hdrview-1.0.1-linux-x86_64
 install -Dm755 hdrview ~/.local/bin/hdrview
 ```
 
@@ -227,6 +227,14 @@ describes its interface.
 
 ## Licence
 
-hdrview's own code is available under MIT or Apache-2.0, at your choice. The camera colour table in
-`src/decode/adobe_coeff.rs` was generated from [LibRaw](https://www.libraw.org), which is available
-under LGPL-2.1 or CDDL-1.0. Dependencies have their own licences.
+hdrview's own code is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+choice. The one exception is the camera colour table in `src/decode/adobe_coeff.rs`. It was generated
+from [LibRaw](https://www.libraw.org) and is under [CDDL-1.0](licenses/CDDL-1.0.txt).
+
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) lists the licences and notices for the code, fonts
+and data in the Linux download. After changing `Cargo.lock`, update it with
+`python3 tools/third_party_notices.py`. Rust's standard library notices are included separately in
+the download.
+
+HEIC photos use HEVC, which is covered by patents in some countries. These licences don't include
+rights to other companies' patents.

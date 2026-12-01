@@ -87,7 +87,7 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 
 **Undecided**
 - Support beyond Linux. Some code is cross-platform, but automatic headroom needs a Wayland compositor and the memory readings use Linux's `/proc`.
-- Public release plans. The repository and its releases are private. Version 1.0.0 is a Linux x86-64 archive built on Fedora, so it needs glibc 2.44 or newer. Build release files with the home folder's path replaced (`--remap-path-prefix`).
+- Packaging beyond the Linux download. The repository and its releases have been public since 1 December 2026. Releases are Linux x86-64 archives built on Fedora, so they need glibc 2.44 or newer. Each includes the licence files, `THIRD-PARTY-NOTICES.txt` (regenerate it with `tools/third_party_notices.py`) and Rust's standard library notices. HEIC support uses HEVC, so patents are a decision for whoever distributes hdrview. Build release files with the home folder's path replaced (`--remap-path-prefix`).
 
 ## Brand Commitments
 
@@ -97,7 +97,7 @@ A fast image viewer that shows HDR photos in HDR. *Inferred* success: highlights
 
 ## Evidence on Hand
 
-- Behaviour is documented in source comments, tests and commit messages. `Cargo.toml` has the product description and the licence (MIT OR Apache-2.0).
+- Behaviour is documented in source comments, tests and commit messages. `Cargo.toml` has the product description and the licence: MIT or Apache-2.0, except CDDL-1.0 for `src/decode/adobe_coeff.rs`, which comes from LibRaw.
 - Commit `584cc86` records peak memory falling from 1043 to 635 MB in a fast slideshow of LightCraft exports. That's one historical test, not a current or general benchmark.
 - `--check` and the performance panel can produce new measurements.
 - `README.md` describes the features, requirements, installation and known limits. The logo is `assets/hdrview.svg`, with a simpler version for 16px. `assets/hdrview.desktop` is the launcher.

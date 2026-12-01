@@ -1,5 +1,12 @@
-// Generated from LibRaw's `adobe_coeff` table (src/tables/colordata.cpp, LibRaw master, LGPL-2.1 / CDDL-1.0);
-// its matrices are Adobe DNG Converter's unless LibRaw notes otherwise. Do not edit by hand.
+// SPDX-License-Identifier: CDDL-1.0
+//
+// Generated from LibRaw's `adobe_coeff` table (src/tables/colordata.cpp, LibRaw master); its
+// matrices are Adobe DNG Converter's unless LibRaw notes otherwise. Do not edit by hand.
+//
+// Copyright 2019-2026 LibRaw LLC (info@libraw.org). LibRaw uses code from dcraw.c, copyright
+// 1997-2018 by Dave Coffin. LibRaw is under LGPL-2.1 or CDDL-1.0: this file is under CDDL-1.0
+// (licenses/CDDL-1.0.txt), unlike the rest of hdrview. Modified by the hdrview contributors:
+// only the table was taken, and turned into Rust.
 
 /// `(LibRaw maker, model prefix, XYZ (D65) → camera × 10000; zeros: none)`, most specific prefix first.
 #[rustfmt::skip]
